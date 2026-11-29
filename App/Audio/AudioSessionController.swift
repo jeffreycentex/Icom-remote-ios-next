@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#if os(iOS)
+@preconcurrency import AVFAudio
+import Foundation
+import IcomAudio
+import Observation
+import Synchronization
+import UIKit
+
+enum AudioSessionEvent: Equatable, Sendable {
+    case activated(playbackOnly: Bool, isAirPlay: Bool, microphoneAvailable: Bool)
+    case interrupted(reason: String)
+    case resumptionRecommended(shouldResume: Bool)
+    case routeChanged(reason: String, isAirPlay: Bool, microphoneAvailable: Bool)
+    case configurationChanged
+    case mediaServicesReset
+    case error(String)
+}
+
+/// Manages iOS 27.2 AVAudioSession activation, routing, and real-time AVAudioEngine 48 kHz conversion.
+@Observable
+@MainActor
+final class AudioSessionController {
+    let microphoneFrames: AsyncStream<(generation: UUID, data: Data)>
+    let microphoneLevels: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>
+    let events: AsyncStream<AudioSessionEvent>
+
+    private(set) var isRunning: Bool = false
+    private(set) var isAirPlayOutput: Bool = false
+    private(set) var microphoneAvailable: Bool = false
+    private(set) var isPlaybackOnly: Bool = true
+    private(set) var currentRouteDescription: String = "Speaker"
+
+    var transmitGainDB: Double = 0.0 {
+        didSet {
+            let clamped = min(max(transmitGainDB, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
+            if clamped != transmitGainDB {
+                transmitGainDB = clamped
+            }
+            worker.setTransmitGainDB(clamped)
+        }
+    }
+
+    @ObservationIgnored private let worker: AudioWorker
+    @ObservationIgnored private let eventContinuation: AsyncStream<AudioSessionEvent>.Continuation
+    @ObservationIgnored nonisolated private let observerBag = ObserverTokenBag()
+
+    init() {
+        var frameCont: AsyncStream<(generation: UUID, data: Data)>.Continuation!
+        self.microphoneFrames = AsyncStream(bufferingPolicy: .bufferingNewest(32)) { frameCont = $0 }
+
+        var levelCont: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation!
+        self.microphoneLevels = AsyncStream(bufferingPolicy: .bufferingNewest(16)) { levelCont = $0 }
+
+        var eventCont: AsyncStream<AudioSessionEvent>.Continuation!
+        self.events = AsyncStream(bufferingPolicy: .bufferingNewest(32)) { eventCont = $0 }
+        self.eventContinuation = eventCont
+
+        self.worker = AudioWorker(frameContinuation: frameCont, levelContinuation: levelCont)
+        installNotifications()
+    }
+
+    deinit {
+        observerBag.removeAll()
+    }
+
+    func start(foregroundActive: Bool? = nil) async {
+        let isForegroundActive = foregroundActive ?? (UIApplication.shared.applicationState == .active)
+        let session = AVAudioSession.sharedInstance()
+
+        do {
+            // Configure playback-only first so we can inspect current AirPlay routing safely.
+            let initialRouteAirPlay = Self.routeIsAirPlay(session.currentRoute)
+            let playbackOnly = !isForegroundActive || initialRouteAirPlay
+
+            if playbackOnly {
+                try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
+            } else {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .allowAirPlay]
+                )
+            }
+
+            try? session.setPreferredSampleRate(48_000)
+            try? session.setPreferredIOBufferDuration(0.02)
+            _ = try await session.activate(options: [])
+
+            // Re-evaluate after activation in case route settled on AirPlay.
+            let routeSnapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: playbackOnly)
+            if routeSnapshot.isAirPlay && !playbackOnly {
+                try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
+            }
+
+            try worker.startEngine(playbackOnly: routeSnapshot.playbackOnly)
+            isRunning = true
+            isAirPlayOutput = routeSnapshot.isAirPlay
+            microphoneAvailable = routeSnapshot.microphoneAvailable
+            isPlaybackOnly = routeSnapshot.playbackOnly
+            currentRouteDescription = routeSnapshot.description
+
+            eventContinuation.yield(
+                .activated(
+                    playbackOnly: routeSnapshot.playbackOnly,
+                    isAirPlay: routeSnapshot.isAirPlay,
+                    microphoneAvailable: routeSnapshot.microphoneAvailable
+                )
+            )
+        } catch {
+            isRunning = false
+            microphoneAvailable = false
+            eventContinuation.yield(.error("Audio start failed: \(error.localizedDescription)"))
+        }
+    }
+
+    func stop() async {
+        worker.stopCapture()
+        worker.stopEngine()
+        isRunning = false
+        microphoneAvailable = false
+        isPlaybackOnly = true
+        let session = AVAudioSession.sharedInstance()
+        _ = try? await session.deactivate(options: [.notifyOthersOnDeactivation])
+    }
+
+    func startCapture() -> UUID {
+        worker.startCapture()
+    }
+
+    func stopCapture() {
+        worker.stopCapture()
+    }
+
+    nonisolated func enqueueReceive(_ pcm48kMono16: Data) {
+        worker.enqueueReceive(pcm48kMono16)
+    }
+
+    func discardReceiveBuffer() {
+        worker.discardReceiveBuffer()
+    }
+
+    private func installNotifications() {
+        let center = NotificationCenter.default
+
+        observerBag.add(
+            center.addObserver(
+                forName: AVAudioSession.didBecomeInactiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let context = notification.userInfo?[AVAudioSession.deactivationContextKey]
+                    as? AVAudioSession.DeactivationContext
+                let reason = Self.describeDeactivation(context)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.worker.stopCapture()
+                    self.isRunning = false
+                    self.eventContinuation.yield(.interrupted(reason: reason))
+                }
+            }
+        )
+
+        observerBag.add(
+            center.addObserver(
+                forName: AVAudioSession.resumptionRecommendationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let context = notification.userInfo?[AVAudioSession.resumptionContextKey]
+                    as? AVAudioSession.ResumptionContext
+                let shouldResume = context?.recommendation == .shouldResume
+                Task { @MainActor [weak self] in
+                    self?.eventContinuation.yield(.resumptionRecommended(shouldResume: shouldResume))
+                }
+            }
+        )
+
+        observerBag.add(
+            center.addObserver(
+                forName: AVAudioSession.routeChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let rawReason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+                let reasonText = Self.describeRouteChangeReason(AVAudioSession.RouteChangeReason(rawValue: rawReason))
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let session = AVAudioSession.sharedInstance()
+                    let snapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: self.isPlaybackOnly)
+                    self.isAirPlayOutput = snapshot.isAirPlay
+                    self.microphoneAvailable = snapshot.microphoneAvailable
+                    self.currentRouteDescription = snapshot.description
+                    self.eventContinuation.yield(
+                        .routeChanged(
+                            reason: reasonText,
+                            isAirPlay: snapshot.isAirPlay,
+                            microphoneAvailable: snapshot.microphoneAvailable
+                        )
+                    )
+                }
+            }
+        )
+
+        observerBag.add(
+            center.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.eventContinuation.yield(.configurationChanged)
+                }
+            }
+        )
+
+        observerBag.add(
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.worker.stopCapture()
+                    self.worker.stopEngine()
+                    self.isRunning = false
+                    self.eventContinuation.yield(.mediaServicesReset)
+                }
+            }
+        )
+    }
+
+    private struct RouteSnapshot {
+        let isAirPlay: Bool
+        let playbackOnly: Bool
+        let microphoneAvailable: Bool
+        let description: String
+    }
+
+    private static func routeIsAirPlay(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { $0.portType == .airPlay }
+    }
+
+    private static func inspectRoute(session: AVAudioSession, requestedPlaybackOnly: Bool) -> RouteSnapshot {
+        let route = session.currentRoute
+        let isAirPlay = routeIsAirPlay(route)
+        let playbackOnly = requestedPlaybackOnly || isAirPlay
+        let micAvailable = !playbackOnly && (session.isInputAvailable || !route.inputs.isEmpty)
+        let outputName = route.outputs.first?.portName ?? "Default"
+        return RouteSnapshot(
+            isAirPlay: isAirPlay,
+            playbackOnly: playbackOnly,
+            microphoneAvailable: micAvailable,
+            description: outputName
+        )
+    }
+
+    private nonisolated static func describeDeactivation(_ context: AVAudioSession.DeactivationContext?) -> String {
+        guard let context else { return "Session deactivated" }
+        if let interruption = context.interruptionContext {
+            switch interruption.reason {
+            case .appWasSuspended:
+                return "App suspended"
+            case .builtInMicMuted:
+                return "Built-in mic muted"
+            case .routeDisconnected:
+                return "Audio route disconnected"
+            default:
+                return "Interrupted by another audio session"
+            }
+        }
+        return "Audio session deactivated"
+    }
+
+    private nonisolated static func describeRouteChangeReason(_ reason: AVAudioSession.RouteChangeReason?) -> String {
+        switch reason {
+        case .newDeviceAvailable: "New audio device connected"
+        case .oldDeviceUnavailable: "Audio device disconnected"
+        case .categoryChange: "Audio category changed"
+        case .override: "Audio route overridden"
+        case .wakeFromSleep: "Woke from sleep"
+        case .noSuitableRouteForCategory: "No suitable audio route"
+        case .routeConfigurationChange: "Route configuration changed"
+        default: "Route changed"
+        }
+    }
+}
+
+private final class ObserverTokenBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        lock.withLock { tokens.append(token) }
+    }
+
+    func removeAll() {
+        let current = lock.withLock {
+            let copy = tokens
+            tokens.removeAll()
+            return copy
+        }
+        let center = NotificationCenter.default
+        for token in current {
+            center.removeObserver(token)
+        }
+    }
+}
+
+/// Thread-safe AVAudioEngine worker converting between hardware sample rates and 48 kHz mono PCM16LE.
+private final class AudioWorker: @unchecked Sendable {
+    private let format48kMono: AVAudioFormat
+    private let rxRing = SampleRing(capacity: 48_000)
+    private let captureToken = Atomic<UInt64>(0)
+
+    private let frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation
+    private let levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
+
+    private let engineLock = NSLock()
+    private let rxLock = NSLock()
+    private let txLock = NSLock()
+
+    private var engine: AVAudioEngine?
+    private var rxConverter: AVAudioConverter?
+    private var rxTargetFormat: AVAudioFormat?
+
+    private var nextGenerationCounter: UInt64 = 0
+    private var activeCaptureUUID: UUID?
+    private var framer = PCM16Framer(samplesPerFrame: 960)
+    private var gain = TransmitAudioGain(decibels: 0.0)
+
+    init(
+        frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation,
+        levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
+    ) {
+        self.format48kMono = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        )!
+        self.frameContinuation = frameContinuation
+        self.levelContinuation = levelContinuation
+    }
+
+    deinit {
+        stopCapture()
+        stopEngine()
+    }
+
+    func setTransmitGainDB(_ db: Double) {
+        txLock.withLock {
+            gain = TransmitAudioGain(decibels: db)
+        }
+    }
+
+    func startCapture() -> UUID {
+        let uuid = UUID()
+        txLock.withLock {
+            nextGenerationCounter &+= 1
+            if nextGenerationCounter == 0 { nextGenerationCounter = 1 }
+            activeCaptureUUID = uuid
+            framer.reset()
+            captureToken.store(nextGenerationCounter, ordering: .releasing)
+        }
+        rxRing.discardPending()
+        return uuid
+    }
+
+    func stopCapture() {
+        captureToken.store(0, ordering: .releasing)
+        txLock.withLock {
+            activeCaptureUUID = nil
+            framer.reset()
+        }
+    }
+
+    func discardReceiveBuffer() {
+        rxRing.discardPending()
+    }
+
+    func startEngine(playbackOnly: Bool) throws {
+        stopEngine()
+
+        let newEngine = AVAudioEngine()
+        let hwOutFormat = newEngine.outputNode.outputFormat(forBus: 0)
+        let outRate = hwOutFormat.sampleRate > 0 ? hwOutFormat.sampleRate : 48_000
+        let renderFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: outRate,
+            channels: 1,
+            interleaved: false
+        )!
+
+        let converter: AVAudioConverter?
+        if abs(outRate - 48_000) > 0.5 {
+            converter = AVAudioConverter(from: format48kMono, to: renderFormat)
+        } else {
+            converter = nil
+        }
+
+        rxLock.withLock {
+            rxTargetFormat = renderFormat
+            rxConverter = converter
+        }
+        rxRing.discardPending()
+
+        let ring = rxRing
+        let sourceNode = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let list = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard !list.isEmpty, let mData = list[0].mData else {
+                return noErr
+            }
+            let ptr = mData.assumingMemoryBound(to: Float.self)
+            let count = Int(frameCount)
+            ring.read(into: ptr, count: count)
+            list[0].mDataByteSize = UInt32(count * MemoryLayout<Float>.size)
+            return noErr
+        }
+
+        newEngine.attach(sourceNode)
+        try newEngine.connectNode(sourceNode, to: newEngine.mainMixerNode, format: renderFormat)
+        try newEngine.connectNode(newEngine.mainMixerNode, to: newEngine.outputNode, format: nil)
+
+        if !playbackOnly {
+            let inputNode = newEngine.inputNode
+            let hwInFormat = inputNode.inputFormat(forBus: 0)
+            if hwInFormat.sampleRate > 0 && hwInFormat.channelCount > 0,
+               let txConverter = AVAudioConverter(from: hwInFormat, to: format48kMono) {
+                try inputNode.installAudioTap(onBus: 0, bufferSize: 1024, format: hwInFormat) { [weak self] readOnlyBuffer, _ in
+                    self?.handleInputBuffer(
+                        AVAudioPCMBuffer(copying: readOnlyBuffer),
+                        inputFormat: hwInFormat,
+                        converter: txConverter
+                    )
+                }
+            }
+        }
+
+        newEngine.prepare()
+        try newEngine.start()
+
+        engineLock.withLock {
+            engine = newEngine
+        }
+    }
+
+    func stopEngine() {
+        let existing = engineLock.withLock { () -> AVAudioEngine? in
+            let current = engine
+            engine = nil
+            return current
+        }
+        if let existing {
+            existing.inputNode.removeTap(onBus: 0)
+            existing.stop()
+        }
+        rxRing.discardPending()
+    }
+
+    func enqueueReceive(_ pcm48kMono16: Data) {
+        let samples48k = PCM16Framer.decode(pcm48kMono16)
+        guard !samples48k.isEmpty else { return }
+
+        let (converter, targetFormat) = rxLock.withLock { (rxConverter, rxTargetFormat) }
+        if let converter, let targetFormat {
+            let ratio = targetFormat.sampleRate / 48_000.0
+            let outCapacity = AVAudioFrameCount(max(16, Int((Double(samples48k.count) * ratio).rounded(.up)) + 16))
+            guard let inBuffer = AVAudioPCMBuffer(
+                pcmFormat: format48kMono,
+                frameCapacity: AVAudioFrameCount(samples48k.count)
+            ),
+            let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+                return
+            }
+
+            inBuffer.frameLength = AVAudioFrameCount(samples48k.count)
+            if let ch0 = inBuffer.floatChannelData?[0] {
+                samples48k.withUnsafeBufferPointer { src in
+                    if let base = src.baseAddress {
+                        ch0.update(from: base, count: samples48k.count)
+                    }
+                }
+            }
+
+            var error: NSError?
+            var didProvide = false
+            let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
+                if didProvide {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                didProvide = true
+                outStatus.pointee = .haveData
+                return inBuffer
+            }
+
+            guard error == nil, status != .error, let outCh0 = outBuffer.floatChannelData?[0] else {
+                return
+            }
+            for i in 0..<Int(outBuffer.frameLength) {
+                rxRing.write(outCh0[i])
+            }
+        } else {
+            for sample in samples48k {
+                rxRing.write(sample)
+            }
+        }
+    }
+
+    private func handleInputBuffer(
+        _ buffer: AVAudioPCMBuffer,
+        inputFormat: AVAudioFormat,
+        converter: AVAudioConverter
+    ) {
+        let token = captureToken.load(ordering: .acquiring)
+        guard token != 0 else { return }
+
+        let ratio = 48_000.0 / max(1.0, inputFormat.sampleRate)
+        let outCapacity = AVAudioFrameCount(max(16, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: format48kMono, frameCapacity: outCapacity) else {
+            return
+        }
+
+        var error: NSError?
+        var didProvide = false
+        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
+            if didProvide {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            didProvide = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        guard error == nil, status != .error,
+              outBuffer.frameLength > 0,
+              let ch0 = outBuffer.floatChannelData?[0] else {
+            return
+        }
+
+        let count = Int(outBuffer.frameLength)
+        let rawSamples = Array(UnsafeBufferPointer(start: ch0, count: count))
+
+        let result: (uuid: UUID, gainResult: TransmitAudioGainResult, frames: [Data])? = txLock.withLock {
+            guard captureToken.load(ordering: .relaxed) == token, let uuid = activeCaptureUUID else {
+                return nil
+            }
+            let gainResult = gain.process(rawSamples)
+            let frames = framer.append(gainResult.samples)
+            return (uuid, gainResult, frames)
+        }
+
+        guard let result else { return }
+        levelContinuation.yield((generation: result.uuid, peak: result.gainResult.peak, clipped: result.gainResult.clipped))
+        for frame in result.frames {
+            frameContinuation.yield((generation: result.uuid, data: frame))
+        }
+    }
+}
+#endif

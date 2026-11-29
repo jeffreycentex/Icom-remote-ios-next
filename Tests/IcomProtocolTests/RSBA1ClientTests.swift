@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
+import Testing
+@testable import IcomProtocol
+
+@Suite("RSBA1ClientActor Session Engine & Safety Tests")
+struct RSBA1ClientTests {
+    // MARK: - Helpers
+
+    private func makeTiming(
+        loginTimeout: Duration = .milliseconds(400),
+        streamGrantTimeout: Duration = .milliseconds(400),
+        tokenRenewalInterval: Duration = .seconds(30),
+        civWatchdogInterval: Duration = .seconds(30),
+        audioWatchdogInterval: Duration = .seconds(30),
+        statusPollInterval: Duration = .seconds(30),
+        txMeterPollInterval: Duration = .seconds(30),
+        maxTransmitDuration: Duration = .seconds(30),
+        civRetryInterval: Duration = .milliseconds(30),
+        toneTuneDuration: Duration = .milliseconds(60),
+        autoTuneTimeout: Duration = .milliseconds(400)
+    ) -> RSBA1TimingConfig {
+        RSBA1TimingConfig(
+            loginTimeout: loginTimeout,
+            streamGrantTimeout: streamGrantTimeout,
+            tokenRenewalInterval: tokenRenewalInterval,
+            civWatchdogInterval: civWatchdogInterval,
+            audioWatchdogInterval: audioWatchdogInterval,
+            statusPollInterval: statusPollInterval,
+            txMeterPollInterval: txMeterPollInterval,
+            maxTransmitDuration: maxTransmitDuration,
+            civRetryInterval: civRetryInterval,
+            toneTuneDuration: toneTuneDuration,
+            autoTuneTimeout: autoTuneTimeout,
+            streamConfigProvider: { kind in
+                UDPStreamConfig(
+                    kind: kind,
+                    sendsPeriodicIdle: false,
+                    includesIdleInRxSequence: kind != .audio,
+                    pingInterval: .seconds(30),
+                    activeIdleInterval: .seconds(30),
+                    quietIdleInterval: .seconds(30),
+                    retransmitTickInterval: .milliseconds(25),
+                    handshakeRetryInterval: .milliseconds(25),
+                    maxHandshakeAttempts: 4
+                )
+            }
+        )
+    }
+
+    private func makeTempStore() -> RestoreStore {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rsba1-test-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("restore.json", isDirectory: false)
+        return RestoreStore(url: url)
+    }
+
+    private func makeConfig(
+        profile: RadioProfile = .ic7300mk2,
+        host: String = "192.168.1.50",
+        clientName: String = "test-ios"
+    ) -> RadioConnectionConfig {
+        RadioConnectionConfig(
+            host: host,
+            controlPort: 50001,
+            defaultCIVPort: 50002,
+            defaultAudioPort: 50003,
+            profile: profile,
+            username: "op1",
+            password: "beer",
+            clientName: clientName
+        )
+    }
+
+    // MARK: - Connection, Capabilities, Ordering & Errors
+
+    @Test("Connects to X-IC-705 via 0x50 StreamStatusPacket with dynamic ports and pre-bound local ports")
+    func connectIC705ViaStreamStatus() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "X-IC-705",
+            advertisedCIVAddress: 0xA4,
+            dynamicCIVPort: 51_102,
+            dynamicAudioPort: 51_103
+        )
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic705))
+
+        let req = try #require(await radio.capturedStreamRequests.first)
+        let sentCIVLocalPort = req.readU32BE(at: 0x7C)
+        let sentAudioLocalPort = req.readU32BE(at: 0x80)
+        #expect(sentCIVLocalPort > 0)
+        #expect(sentAudioLocalPort > 0)
+        #expect(sentCIVLocalPort != sentAudioLocalPort)
+
+        #expect(await radio.civSocket.connectedRemotePort == 51_102)
+        #expect(await radio.audioSocket.connectedRemotePort == 51_103)
+
+        let eventsTask = Task {
+            for await event in client.events {
+                if case .stateChanged(let state) = event, state.phase == .ready {
+                    return state
+                }
+            }
+            return RadioState()
+        }
+        let readyState = await eventsTask.value
+        #expect(readyState.connectedRadioName == "X-IC-705")
+        #expect(readyState.civAddress == 0xA4)
+        #expect(readyState.isPTTArmed == false)
+        #expect(readyState.dataModSource == RadioProfile.ic705.lanModValue)
+        #expect(readyState.voiceModSource == RadioProfile.ic705.lanModValue)
+
+        await client.disconnect()
+    }
+
+    @Test("Connects to IC-7300MK2 with Capabilities before TokenResponse(0x05) and via 0x90 ConnInfoNotice grant")
+    func connectCapabilitiesFirstAndConnInfoGrant() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            capabilitiesBeforeTokenAuth: true,
+            grantViaConnInfoNotice: true
+        )
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2, clientName: "ipad-shack"))
+
+        #expect(await radio.civSocket.connectedRemotePort == 50002)
+        #expect(await radio.audioSocket.connectedRemotePort == 50003)
+        #expect(await radio.controlSocket.connectedRemotePort == 50001)
+
+        // Verify ConnInfoNotice updated control stream SIDs for subsequent packets (like disconnect token removal).
+        await client.disconnect()
+        let lastControlPackets = await radio.controlSocket.sentDatagrams
+        #expect(lastControlPackets.contains { $0.count == RSBA1Constants.tokenSize && $0[0x15] == RSBA1Constants.tokenRemoveMagic })
+        let tokenRemoval = try #require(lastControlPackets.last { $0.count == RSBA1Constants.tokenSize })
+        #expect(tokenRemoval.readU32BE(at: 8) == 0xBEEF_9901)
+        #expect(tokenRemoval.readU32BE(at: 12) == 0xCAFE_9902)
+    }
+
+    @Test("Connects cleanly when TokenResponse(0x05) arrives before Capabilities")
+    func connectTokenAuthBeforeCapabilities() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            capabilitiesBeforeTokenAuth: false,
+            grantViaConnInfoNotice: false
+        )
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        await client.disconnect()
+    }
+
+    @Test("Throws authenticationFailed on 0xFEFFFFFF login error")
+    func authenticationFailed() async {
+        let radio = SimulatedRSBA1Radio(failAuthOnLogin: true)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        do {
+            try await client.connect(config: makeConfig())
+            Issue.record("Expected authenticationFailed")
+        } catch let err as RadioClientError {
+            #expect(err == .authenticationFailed)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test("Throws radioBusy and sends untracked 16B idle when another computer owns radio in 0x90")
+    func radioBusyBeforeStreamRequest() async {
+        let radio = SimulatedRSBA1Radio(busyBeforeStreamRequestBy: "SHACK-PC")
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        do {
+            try await client.connect(config: makeConfig(clientName: "mobile-ios"))
+            Issue.record("Expected radioBusy")
+        } catch let err as RadioClientError {
+            #expect(err == .radioBusy("SHACK-PC"))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        let idles = await radio.capturedUntrackedIdleSeqs
+        #expect(idles.contains(0x0042))
+    }
+
+    // MARK: - PTT Unlock Gate, TX Split & Safety Cutoffs
+
+    @Test("PTT unlock gate blocks un-armed startPTT and splits 1920B TX PCM into 1388B + 580B packets when armed")
+    func pttUnlockGateAndTxAudioSplit() async throws {
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+
+        // Must refuse startPTT() while disarmed and send ZERO 1C 00 01 commands.
+        do {
+            try await client.startPTT()
+            Issue.record("Expected transmitLocked when PTT is not armed")
+        } catch let err as RadioClientError {
+            guard case .transmitLocked = err else {
+                Issue.record("Expected transmitLocked, got \(err)")
+                return
+            }
+        }
+        let commandsBeforeArm = await radio.capturedCIVCommands
+        #expect(!commandsBeforeArm.contains([0x1C, 0x00, 0x01]))
+
+        // Arm Voice -> startPTT -> send 1920B PCM -> stopPTT.
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+        #expect(await radio.isTransmitting == true)
+
+        let pcm = Data((0..<RSBA1Constants.txPCMFrameBytes).map { UInt8($0 & 0xFF) })
+        try await client.sendTxPCM48kMono16(pcm)
+
+        let txPackets = await radio.capturedAudioPackets
+        #expect(txPackets.count == 2)
+        #expect(txPackets[0].count == 1388)
+        #expect(txPackets[1].count == 580)
+        #expect(RSBA1Packet.parseAudioPayload(txPackets[0]) == Data(pcm.prefix(1364)))
+        #expect(RSBA1Packet.parseAudioPayload(txPackets[1]) == Data(pcm.suffix(556)))
+
+        await client.stopPTT(reason: "Operator released PTT", forceRadioUnkey: false)
+        #expect(await radio.isTransmitting == false)
+        let allCommands = await radio.capturedCIVCommands
+        #expect(allCommands.contains([0x1C, 0x00, 0x01]))
+        #expect(allCommands.contains([0x1C, 0x00, 0x00]))
+
+        await client.disconnect()
+    }
+
+    @Test("maxTransmitDuration expiry auto-unkeys, disarms PTT, and emits pttAutoStopped")
+    func pttMaxDurationSafetyCutoff() async throws {
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(maxTransmitDuration: .milliseconds(100))
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+
+        var sawTransmitting = false
+        var sawAutoStopped = false
+        var disarmedAfterCutoff = false
+        for await event in client.events {
+            switch event {
+            case .pttAutoStopped(let reason):
+                #expect(reason == "Maximum transmit time reached")
+                sawAutoStopped = true
+            case .stateChanged(let state):
+                if state.phase == .transmitting && state.isTransmitting {
+                    sawTransmitting = true
+                } else if sawTransmitting && !state.isTransmitting && !state.isPTTArmed && state.phase == .ready {
+                    disarmedAfterCutoff = true
+                }
+            default:
+                break
+            }
+            if sawAutoStopped && disarmedAfterCutoff {
+                break
+            }
+        }
+
+        #expect(sawAutoStopped)
+        #expect(disarmedAfterCutoff)
+        #expect(await radio.isTransmitting == false)
+
+        await client.disconnect()
+    }
+
+    @Test("Unconfirmed unkey sets transmitUncertain = true and locks PTT")
+    func unconfirmedUnkeyLocksPTT() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            dropUnkeyReplies: true
+        )
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(civRetryInterval: .milliseconds(20))
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+
+        await client.stopPTT(reason: "Release", forceRadioUnkey: false)
+
+        var sawUncertainState = false
+        var sawTimeoutError = false
+        for await event in client.events {
+            switch event {
+            case .stateChanged(let state) where state.transmitUncertain && !state.isPTTArmed:
+                sawUncertainState = true
+            case .error(.commandTimeout):
+                sawTimeoutError = true
+            default:
+                break
+            }
+            if sawUncertainState && sawTimeoutError {
+                break
+            }
+        }
+        #expect(sawUncertainState)
+        #expect(sawTimeoutError)
+
+        do {
+            try await client.setPTTArmed(true)
+            Issue.record("Expected transmitLocked when transmitUncertain is true")
+        } catch let err as RadioClientError {
+            guard case .transmitLocked = err else {
+                Issue.record("Expected transmitLocked, got \(err)")
+                return
+            }
+        }
+
+        await client.disconnect()
+    }
+
+    // MARK: - Watchdog & Token Renewal Recovery
+
+    @Test("CI-V silence watchdog automatically sends 0xC0 civOpenClose(isClose: false)")
+    func civSilenceWatchdog() async throws {
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(civWatchdogInterval: .milliseconds(80))
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        let initialOpens = await radio.capturedCIVOpenClose.filter { !$0.isClose }.count
+        #expect(initialOpens >= 1)
+
+        var sawWatchdogLog = false
+        for await event in client.events {
+            if case .log(let msg) = event, msg.contains("CI-V watchdog") {
+                sawWatchdogLog = true
+                break
+            }
+        }
+        #expect(sawWatchdogLog)
+
+        let totalOpens = await radio.capturedCIVOpenClose.filter { !$0.isClose }.count
+        #expect(totalOpens > initialOpens)
+
+        await client.disconnect()
+    }
+
+    @Test("Token renewal sends 0x40 magic=0x05 and recovers from 0xFFFFFFFF rejection by re-sending streamRequest")
+    func tokenRenewalAndRejectionRecovery() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            rejectTokenRenewalOnce: true
+        )
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(tokenRenewalInterval: .milliseconds(80))
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        #expect(await radio.capturedStreamRequests.count == 1)
+
+        var sawRecoveryLog = false
+        for await event in client.events {
+            if case .log(let msg) = event, msg.contains("re-sent stream request") {
+                sawRecoveryLog = true
+                break
+            }
+        }
+        #expect(sawRecoveryLog)
+        #expect(await radio.capturedStreamRequests.count >= 2)
+
+        await client.disconnect()
+    }
+
+    // MARK: - Durable RestoreStore, Clean Disconnect & Low-Power Tune
+
+    @Test("Durable RestoreStore saves originals on connect, restores on disconnect, and recovers crashed journals on next connect")
+    func durableRestoreStoreAndDisconnectLifecycle() async throws {
+        let store = makeTempStore()
+        let config = makeConfig(profile: .ic7300mk2, host: "192.168.1.99")
+
+        // 1. Connect saves original DATA MOD (2) & DATA OFF MOD (0) before writing LAN (5).
+        let radio1 = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialDataMod: 2,
+            initialVoiceMod: 0
+        )
+        await radio1.installHooks()
+        let client1 = RSBA1ClientActor(
+            socketFactory: { radio1.nextSocketSync() },
+            restoreStore: store,
+            timing: makeTiming()
+        )
+        try await client1.connect(config: config)
+
+        let journalWhileConnected = try store.load()
+        #expect(journalWhileConnected["IC-7300MK2@192.168.1.99:DATA_MOD"] == 2)
+        #expect(journalWhileConnected["IC-7300MK2@192.168.1.99:DATA_OFF_MOD"] == 0)
+        #expect(await radio1.dataModValue == 5)
+        #expect(await radio1.voiceModValue == 5)
+
+        // Low-power tune temporarily changes to AM / power 38, streams 1 kHz tone, and restores originals + clears TUNE_* journal.
+        try await client1.runTune(.lowPower)
+        #expect(await radio1.modeCode == RadioMode.usb.civCode)
+        #expect(await radio1.rfPowerRaw == 128)
+        #expect((await radio1.capturedAudioPackets).count >= 2)
+        let journalAfterTune = try store.load()
+        #expect(journalAfterTune["IC-7300MK2@192.168.1.99:TUNE_MODE"] == nil)
+        #expect(journalAfterTune["IC-7300MK2@192.168.1.99:TUNE_POWER"] == nil)
+
+        // Clean disconnect restores modulation originals, sends 0xC0 close, 0x40 magic=0x01, and 0x05 disconnects.
+        await client1.disconnect()
+
+        #expect(await radio1.dataModValue == 2)
+        #expect(await radio1.voiceModValue == 0)
+        #expect((try store.load()).isEmpty)
+        #expect(await radio1.capturedCIVOpenClose.contains { $0.isClose && $0.magic == 0x00 })
+        #expect(await radio1.capturedTokenMagics.contains(RSBA1Constants.tokenRemoveMagic))
+        #expect(await radio1.capturedControlDisconnects == 1)
+        #expect(await radio1.capturedCIVDisconnects == 1)
+        #expect(await radio1.capturedAudioDisconnects == 1)
+
+        // 2. Simulate crash leaving TUNE_* and DATA_MOD/DATA_OFF_MOD on disk, then reconnect & verify recovery!
+        try store.update([
+            "IC-7300MK2@192.168.1.99:TUNE_MODE": Int(RadioMode.lsb.civCode),
+            "IC-7300MK2@192.168.1.99:TUNE_DATA": 1,
+            "IC-7300MK2@192.168.1.99:TUNE_FILTER": 2,
+            "IC-7300MK2@192.168.1.99:TUNE_POWER": 200,
+            "IC-7300MK2@192.168.1.99:DATA_MOD": 1,
+            "IC-7300MK2@192.168.1.99:DATA_OFF_MOD": 3
+        ])
+
+        let radio2 = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialModeCode: RadioMode.am.civCode,
+            initialDataMode: false,
+            initialFilter: 1,
+            initialPowerRaw: 38,
+            initialDataMod: 5,
+            initialVoiceMod: 5
+        )
+        await radio2.installHooks()
+        let client2 = RSBA1ClientActor(
+            socketFactory: { radio2.nextSocketSync() },
+            restoreStore: store,
+            timing: makeTiming()
+        )
+        try await client2.connect(config: config)
+
+        // Crashed TUNE_* settings were restored on connect & cleared from disk.
+        #expect(await radio2.modeCode == RadioMode.lsb.civCode)
+        #expect(await radio2.dataMode == true)
+        #expect(await radio2.filter == 2)
+        #expect(await radio2.rfPowerRaw == 200)
+        let journalAfterCrashRecovery = try store.load()
+        #expect(journalAfterCrashRecovery["IC-7300MK2@192.168.1.99:TUNE_MODE"] == nil)
+        #expect(journalAfterCrashRecovery["IC-7300MK2@192.168.1.99:DATA_MOD"] == 1)
+        #expect(journalAfterCrashRecovery["IC-7300MK2@192.168.1.99:DATA_OFF_MOD"] == 3)
+
+        // Disconnect now restores the original DATA_MOD=1 & DATA_OFF_MOD=3 from the crash journal!
+        await client2.disconnect()
+        #expect(await radio2.dataModValue == 1)
+        #expect(await radio2.voiceModValue == 3)
+        #expect((try store.load()).isEmpty)
+    }
+
+    // MARK: - Controls, RX Audio & Inbound Mode Change Auto-Disarm
+
+    @Test("Controls update radio state, RX audio yields PCM frames, and inbound CW mode auto-disarms active PTT")
+    func controlsRxAudioAndInboundModeAutoDisarm() async throws {
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+
+        try await client.setFrequencyHz(14_074_000)
+        #expect(await radio.frequencyHz == 14_074_000)
+
+        try await client.setOperatingMode(.am, dataMode: false, filter: 2)
+        #expect(await radio.modeCode == RadioMode.am.civCode)
+        #expect(await radio.filter == 2)
+
+        try await client.setRFPowerPercent(50)
+        #expect(await radio.rfPowerRaw == 128)
+
+        // Inject RX audio frame from radio and verify rxAudioFrames delivery.
+        let rxPCM = Data((0..<1364).map { UInt8($0 & 0xFF) })
+        await radio.injectRXAudio(rxPCM)
+        var receivedPCM: Data?
+        for await frame in client.rxAudioFrames {
+            receivedPCM = frame
+            break
+        }
+        #expect(receivedPCM == rxPCM)
+
+        // Arm & key PTT, then simulate radio changing mode to CW (0x03) via transceive CI-V frame.
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+        #expect(await radio.isTransmitting == true)
+
+        await radio.injectCIVTransceive([0x01, 0x03, 0x01])
+
+        var sawAutoStopped = false
+        for await event in client.events {
+            if case .pttAutoStopped = event {
+                sawAutoStopped = true
+                break
+            }
+        }
+        #expect(sawAutoStopped)
+        #expect(await radio.isTransmitting == false)
+
+        await client.disconnect()
+    }
+
+    @Test("13. Pre-connect modulation preference and 4-byte 1A 06 DATA mode + filter writes")
+    func preConnectModulationPreferenceAndDataModeWrites() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialDataMod: 1,
+            initialVoiceMod: 0
+        )
+        await radio.installHooks()
+
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        // Disable DATA MOD management before connecting; VOICE MOD remains managed.
+        try await client.setModulationManagement(.data, enabled: false)
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+
+        #expect(await radio.dataModValue == 1)
+        #expect(await radio.voiceModValue == RadioProfile.ic7300mk2.lanModValue)
+        let connectedState = await client.currentState()
+        #expect(connectedState.managesDataMod == false)
+        #expect(connectedState.managesVoiceMod == true)
+        #expect(connectedState.modRestorePending == true)
+
+        // Switching into LSB-D with FIL2 must send 4-byte [0x1A, 0x06, 0x01, 0x02].
+        try await client.setOperatingMode(.lsb, dataMode: true, filter: 2)
+        #expect(await radio.modeCode == RadioMode.lsb.civCode)
+        #expect(await radio.dataMode == true)
+        #expect(await radio.filter == 2)
+        let stateAfterDataOn = await client.currentState()
+        #expect(stateAfterDataOn.mode == .lsb)
+        #expect(stateAfterDataOn.dataMode == true)
+        #expect(stateAfterDataOn.filter == 2)
+
+        let commandsAfterOn = await radio.capturedCIVCommands
+        #expect(commandsAfterOn.contains([0x1A, 0x06, 0x01, 0x02]))
+
+        // Turning DATA mode off must send 4-byte [0x1A, 0x06, 0x00, 0x00].
+        try await client.setOperatingMode(.lsb, dataMode: false, filter: 1)
+        #expect(await radio.dataMode == false)
+        let commandsAfterOff = await radio.capturedCIVCommands
+        #expect(commandsAfterOff.contains([0x1A, 0x06, 0x00, 0x00]))
+
+        await client.disconnect()
+        #expect(await radio.voiceModValue == 0)
+        #expect(await radio.dataModValue == 1)
+    }
+}
+
+// MARK: - Simulated RS-BA1 Radio Harness
+
+private actor SimulatedRSBA1Radio {
+    let controlSocket = MockDatagramSocket(localIPv4: 0xC0A8_0164, initialPort: 0)
+    let civSocket = MockDatagramSocket(localIPv4: 0xC0A8_0164, initialPort: 0)
+    let audioSocket = MockDatagramSocket(localIPv4: 0xC0A8_0164, initialPort: 0)
+
+    private let socketQueue = SocketQueue()
+
+    let advertisedName: String
+    let advertisedCIVAddress: UInt8
+    let failAuthOnLogin: Bool
+    let capabilitiesBeforeTokenAuth: Bool
+    let busyBeforeStreamRequestBy: String?
+    let grantViaConnInfoNotice: Bool
+    let dynamicCIVPort: UInt16
+    let dynamicAudioPort: UInt16
+    let dropUnkeyReplies: Bool
+    var rejectTokenRenewalOnce: Bool
+
+    var frequencyHz: UInt64 = 7_074_000
+    var modeCode: UInt8
+    var dataMode: Bool
+    var filter: UInt8
+    var rfPowerRaw: UInt8
+    var isTransmitting = false
+    var tunerState: UInt8 = 0
+    var dataModValue: UInt8
+    var voiceModValue: UInt8
+
+    private var controlSeq: UInt16 = 1
+    private var civSeq: UInt16 = 1
+    private var initialAuthDone = false
+    private var controlLocalSID: UInt32 = 0
+    private let controlRemoteSID: UInt32 = 0xCAFE_0001
+    private let civRemoteSID: UInt32 = 0xCAFE_0002
+    private let audioRemoteSID: UInt32 = 0xCAFE_0003
+
+    private(set) var capturedStreamRequests: [Data] = []
+    private(set) var capturedCIVCommands: [[UInt8]] = []
+    private(set) var capturedCIVOpenClose: [(isClose: Bool, magic: UInt8)] = []
+    private(set) var capturedTokenMagics: [UInt8] = []
+    private(set) var capturedAudioPackets: [Data] = []
+    private(set) var capturedUntrackedIdleSeqs: [UInt16] = []
+    private(set) var capturedControlDisconnects = 0
+    private(set) var capturedCIVDisconnects = 0
+    private(set) var capturedAudioDisconnects = 0
+
+    init(
+        advertisedName: String = "IC-7300MK2",
+        advertisedCIVAddress: UInt8 = 0xB6,
+        failAuthOnLogin: Bool = false,
+        capabilitiesBeforeTokenAuth: Bool = false,
+        busyBeforeStreamRequestBy: String? = nil,
+        grantViaConnInfoNotice: Bool = false,
+        dynamicCIVPort: UInt16 = 50_002,
+        dynamicAudioPort: UInt16 = 50_003,
+        dropUnkeyReplies: Bool = false,
+        rejectTokenRenewalOnce: Bool = false,
+        initialModeCode: UInt8 = RadioMode.usb.civCode,
+        initialDataMode: Bool = false,
+        initialFilter: UInt8 = 1,
+        initialPowerRaw: UInt8 = 128,
+        initialDataMod: UInt8 = 0,
+        initialVoiceMod: UInt8 = 0
+    ) {
+        self.advertisedName = advertisedName
+        self.advertisedCIVAddress = advertisedCIVAddress
+        self.failAuthOnLogin = failAuthOnLogin
+        self.capabilitiesBeforeTokenAuth = capabilitiesBeforeTokenAuth
+        self.busyBeforeStreamRequestBy = busyBeforeStreamRequestBy
+        self.grantViaConnInfoNotice = grantViaConnInfoNotice
+        self.dynamicCIVPort = dynamicCIVPort
+        self.dynamicAudioPort = dynamicAudioPort
+        self.dropUnkeyReplies = dropUnkeyReplies
+        self.rejectTokenRenewalOnce = rejectTokenRenewalOnce
+        self.modeCode = initialModeCode
+        self.dataMode = initialDataMode
+        self.filter = initialFilter
+        self.rfPowerRaw = initialPowerRaw
+        self.dataModValue = initialDataMod
+        self.voiceModValue = initialVoiceMod
+        self.socketQueue.enqueue([controlSocket, civSocket, audioSocket])
+    }
+
+    nonisolated func nextSocketSync() -> any UDPDatagramSocket {
+        socketQueue.dequeue()
+    }
+
+    func installHooks() async {
+        await controlSocket.setOnSend { [weak self] pkt in
+            await self?.handleControlSend(pkt)
+        }
+        await civSocket.setOnSend { [weak self] pkt in
+            await self?.handleCIVSend(pkt)
+        }
+        await audioSocket.setOnSend { [weak self] pkt in
+            await self?.handleAudioSend(pkt)
+        }
+    }
+
+    func injectRXAudio(_ pcm: Data) async {
+        let pkt = RSBA1Packet.audioFrame(
+            senderID: audioRemoteSID,
+            receiverID: 0,
+            sendAudioSeq: 1,
+            pcmPayload: pcm
+        )
+        await audioSocket.injectIncoming(pkt)
+    }
+
+    func injectCIVTransceive(_ payload: [UInt8]) async {
+        let encoded = CIVCodec.encode(command: payload, radioAddress: 0x00, controllerAddress: advertisedCIVAddress)
+        let seq = nextCIVSeq()
+        var pkt = RSBA1Packet.civData(
+            senderID: civRemoteSID,
+            receiverID: 0,
+            sendSeq: seq,
+            payload: encoded
+        )
+        pkt.writeU16LE(seq, at: 6)
+        await civSocket.injectIncoming(pkt)
+    }
+
+    private func handleControlSend(_ pkt: Data) async {
+        guard pkt.count >= RSBA1Constants.controlSize else { return }
+        let type = pkt.readU16LE(at: 4)
+        let clientSID = pkt.readU32BE(at: 8)
+        controlLocalSID = clientSID
+
+        if type == RSBA1Constants.pktTypeAreYouThere {
+            await controlSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeIAmHere, seq: 0, sent: controlRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeAreYouReady {
+            await controlSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeAreYouReady, seq: 1, sent: controlRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeDisconnect {
+            capturedControlDisconnects += 1
+            return
+        }
+        guard type == RSBA1Constants.pktTypeData else { return }
+
+        if pkt.count == RSBA1Constants.controlSize {
+            let seq = pkt.readU16LE(at: 6)
+            capturedUntrackedIdleSeqs.append(seq)
+            return
+        }
+
+        if pkt.count == RSBA1Constants.loginSize {
+            let reqTok = pkt.readU16LE(at: 0x1A)
+            let err: UInt32 = failAuthOnLogin ? 0xFEFF_FFFF : 0
+            let resp = makeLoginResponse(senderID: controlRemoteSID, receiverID: clientSID, tokRequest: reqTok, token: 0xDEAD_BEEF, errorCode: err)
+            await controlSocket.injectIncoming(resp)
+            return
+        }
+
+        if pkt.count == RSBA1Constants.tokenSize {
+            let magic = pkt[0x15]
+            capturedTokenMagics.append(magic)
+            guard magic == RSBA1Constants.tokenRenewMagic else { return }
+            let reqTok = pkt.readU16LE(at: 0x1A)
+            let tok = pkt.readU32LE(at: 0x1C)
+
+            if !initialAuthDone {
+                initialAuthDone = true
+                if let busyComputer = busyBeforeStreamRequestBy {
+                    let busyNotice = makeConnInfoNotice(
+                        senderID: controlRemoteSID,
+                        receiverID: clientSID,
+                        seq: 0x0042,
+                        tokRequest: reqTok,
+                        token: tok,
+                        isBusy: true,
+                        computerName: busyComputer
+                    )
+                    await controlSocket.injectIncoming(busyNotice)
+                    return
+                }
+                let tokenResp = makeTokenResponse(senderID: controlRemoteSID, receiverID: clientSID, magic: magic, tokRequest: reqTok, token: tok, responseCode: 0)
+                let caps = makeCapabilities(senderID: controlRemoteSID, receiverID: clientSID)
+                if capabilitiesBeforeTokenAuth {
+                    await controlSocket.injectIncoming(caps)
+                    await controlSocket.injectIncoming(tokenResp)
+                } else {
+                    await controlSocket.injectIncoming(tokenResp)
+                    await controlSocket.injectIncoming(caps)
+                }
+            } else if rejectTokenRenewalOnce {
+                rejectTokenRenewalOnce = false
+                let rejected = makeTokenResponse(
+                    senderID: controlRemoteSID,
+                    receiverID: clientSID,
+                    magic: magic,
+                    tokRequest: 0x7788,
+                    token: 0xCAFE_4321,
+                    responseCode: 0xFFFF_FFFF
+                )
+                await controlSocket.injectIncoming(rejected)
+            } else {
+                let ok = makeTokenResponse(senderID: controlRemoteSID, receiverID: clientSID, magic: magic, tokRequest: reqTok, token: tok, responseCode: 0)
+                await controlSocket.injectIncoming(ok)
+            }
+            return
+        }
+
+        if pkt.count == RSBA1Constants.connInfoSize && pkt[0x15] == RSBA1Constants.streamRequestMagic {
+            capturedStreamRequests.append(pkt)
+            let reqTok = pkt.readU16LE(at: 0x1A)
+
+            if grantViaConnInfoNotice {
+                let notice = makeConnInfoNotice(
+                    senderID: 0xCAFE_9902,
+                    receiverID: 0xBEEF_9901,
+                    seq: nextControlSeq(),
+                    tokRequest: reqTok &+ 1,
+                    token: 0x9988_7766,
+                    isBusy: true,
+                    computerName: pkt.readNullTerminatedASCII(in: 0x64..<0x74)
+                )
+                await controlSocket.injectIncoming(notice)
+            } else {
+                let status = makeStreamStatus(
+                    senderID: controlRemoteSID,
+                    receiverID: clientSID,
+                    civPort: dynamicCIVPort,
+                    audioPort: dynamicAudioPort
+                )
+                await controlSocket.injectIncoming(status)
+            }
+        }
+    }
+
+    private func handleCIVSend(_ pkt: Data) async {
+        guard pkt.count >= RSBA1Constants.controlSize else { return }
+        let type = pkt.readU16LE(at: 4)
+        let clientSID = pkt.readU32BE(at: 8)
+
+        if type == RSBA1Constants.pktTypeAreYouThere {
+            await civSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeIAmHere, seq: 0, sent: civRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeAreYouReady {
+            await civSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeAreYouReady, seq: 1, sent: civRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeDisconnect {
+            capturedCIVDisconnects += 1
+            return
+        }
+        guard type == RSBA1Constants.pktTypeData else { return }
+
+        if pkt.count == RSBA1Constants.openCloseSize && pkt[0x10] == 0xC0 {
+            let magic = pkt[0x15]
+            capturedCIVOpenClose.append((isClose: magic == 0x00, magic: magic))
+            return
+        }
+
+        if let civBytes = RSBA1Packet.parseCIVData(pkt),
+           civBytes.count >= 6,
+           civBytes[0] == 0xFE, civBytes[1] == 0xFE, civBytes.last == 0xFD
+        {
+            let cmd = Array(civBytes.dropFirst(4).dropLast())
+            capturedCIVCommands.append(cmd)
+            if let replyPayload = processCIVCommand(cmd) {
+                let encodedReply = CIVCodec.encode(command: replyPayload, radioAddress: 0xE0, controllerAddress: advertisedCIVAddress)
+                let seq = nextCIVSeq()
+                var replyPkt = RSBA1Packet.civData(
+                    senderID: civRemoteSID,
+                    receiverID: clientSID,
+                    sendSeq: seq,
+                    payload: encodedReply
+                )
+                replyPkt.writeU16LE(seq, at: 6)
+                await civSocket.injectIncoming(replyPkt)
+            }
+        }
+    }
+
+    private func handleAudioSend(_ pkt: Data) async {
+        guard pkt.count >= RSBA1Constants.controlSize else { return }
+        let type = pkt.readU16LE(at: 4)
+        let clientSID = pkt.readU32BE(at: 8)
+
+        if type == RSBA1Constants.pktTypeAreYouThere {
+            await audioSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeIAmHere, seq: 0, sent: audioRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeAreYouReady {
+            await audioSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeAreYouReady, seq: 1, sent: audioRemoteSID, rcvd: clientSID))
+            return
+        }
+        if type == RSBA1Constants.pktTypeDisconnect {
+            capturedAudioDisconnects += 1
+            return
+        }
+        if type == RSBA1Constants.pktTypeData && pkt.count > RSBA1Constants.audioHeaderSize {
+            capturedAudioPackets.append(pkt)
+        }
+    }
+
+    private func processCIVCommand(_ cmd: [UInt8]) -> [UInt8]? {
+        guard !cmd.isEmpty else { return nil }
+        switch cmd[0] {
+        case 0x03:
+            return [0x03] + CIVCodec.encodeFrequencyHz(frequencyHz)
+        case 0x05 where cmd.count >= 6:
+            if let hz = CIVCodec.decodeFrequencyHz(Data(cmd.dropFirst().prefix(5))) {
+                frequencyHz = hz
+            }
+            return [0xFB]
+        case 0x04:
+            return [0x04, modeCode, filter]
+        case 0x06 where cmd.count >= 2:
+            modeCode = cmd[1]
+            if cmd.count >= 3 { filter = cmd[2] }
+            return [0xFB]
+        case 0x1A where cmd.count == 2 && cmd[1] == 0x06:
+            return [0x1A, 0x06, dataMode ? 0x01 : 0x00, dataMode ? filter : 0x00]
+        case 0x1A where cmd.count == 4 && cmd[1] == 0x06:
+            dataMode = cmd[2] != 0
+            if dataMode && cmd[3] != 0 {
+                filter = cmd[3]
+            }
+            return [0xFB]
+        case 0x1A where cmd.count == 3 && cmd[1] == 0x06:
+            // Physical Icom transceivers reject 1-byte DATA writes missing the filter byte.
+            return [0xFA]
+        case 0x1C where cmd.count == 2 && cmd[1] == 0x00:
+            return [0x1C, 0x00, isTransmitting ? 0x01 : 0x00]
+        case 0x1C where cmd.count >= 3 && cmd[1] == 0x00:
+            if cmd[2] == 0x00 && dropUnkeyReplies {
+                return nil
+            }
+            isTransmitting = cmd[2] != 0
+            return [0xFB]
+        case 0x1C where cmd.count == 2 && cmd[1] == 0x01:
+            return [0x1C, 0x01, tunerState]
+        case 0x1C where cmd.count >= 3 && cmd[1] == 0x01:
+            tunerState = cmd[2] == 0x02 ? 0x00 : cmd[2]
+            return [0xFB]
+        case 0x14 where cmd.count == 2 && cmd[1] == 0x0A:
+            return [0x14, 0x0A] + CIVCodec.encodeLevel0To255(rfPowerRaw)
+        case 0x14 where cmd.count >= 4 && cmd[1] == 0x0A:
+            if let raw = CIVCodec.decodeLevel0To255(Data(cmd.dropFirst(2).prefix(2))) {
+                rfPowerRaw = raw
+            }
+            return [0xFB]
+        case 0x1A where cmd.count == 4 && cmd[1] == 0x05:
+            let item = (UInt16(cmd[2]) << 8) | UInt16(cmd[3])
+            let val: UInt8
+            if item == RadioProfile.ic7300mk2.dataModMenuItem || item == RadioProfile.ic705.dataModMenuItem {
+                val = dataModValue
+            } else {
+                val = voiceModValue
+            }
+            return [0x1A, 0x05, cmd[2], cmd[3], CIVCodec.bcdByte(Int(val))]
+        case 0x1A where cmd.count >= 5 && cmd[1] == 0x05:
+            let item = (UInt16(cmd[2]) << 8) | UInt16(cmd[3])
+            if let decoded = CIVCodec.decodeBCDByte(cmd[4]) {
+                if item == RadioProfile.ic7300mk2.dataModMenuItem || item == RadioProfile.ic705.dataModMenuItem {
+                    dataModValue = UInt8(decoded)
+                } else {
+                    voiceModValue = UInt8(decoded)
+                }
+            }
+            return [0xFB]
+        default:
+            return [0xFB]
+        }
+    }
+
+    private func nextControlSeq() -> UInt16 {
+        defer { controlSeq &+= 1 }
+        return controlSeq
+    }
+
+    private func nextCIVSeq() -> UInt16 {
+        defer { civSeq &+= 1 }
+        return civSeq
+    }
+
+    private func makeControl(type: UInt16, seq: UInt16, sent: UInt32, rcvd: UInt32) -> Data {
+        RSBA1Packet.control(type: type, sequence: seq, senderID: sent, receiverID: rcvd)
+    }
+
+    private func makeLoginResponse(
+        senderID: UInt32,
+        receiverID: UInt32,
+        tokRequest: UInt16,
+        token: UInt32,
+        errorCode: UInt32
+    ) -> Data {
+        var data = RSBA1OuterHeader(
+            length: UInt32(RSBA1Constants.loginResponseSize),
+            type: RSBA1Constants.pktTypeData,
+            sequence: nextControlSeq(),
+            senderID: senderID,
+            receiverID: receiverID
+        ).encode(totalLength: RSBA1Constants.loginResponseSize)
+        data.writeU16LE(tokRequest, at: 0x1A)
+        data.writeU32LE(token, at: 0x1C)
+        data.writeU32LE(errorCode, at: 0x30)
+        data.writeBytes("FTTH".utf8, at: 0x40)
+        return data
+    }
+
+    private func makeTokenResponse(
+        senderID: UInt32,
+        receiverID: UInt32,
+        magic: UInt8,
+        tokRequest: UInt16,
+        token: UInt32,
+        responseCode: UInt32
+    ) -> Data {
+        var data = RSBA1OuterHeader(
+            length: UInt32(RSBA1Constants.tokenSize),
+            type: RSBA1Constants.pktTypeData,
+            sequence: nextControlSeq(),
+            senderID: senderID,
+            receiverID: receiverID
+        ).encode(totalLength: RSBA1Constants.tokenSize)
+        data.writeU8(0x02, at: 0x14)
+        data.writeU8(magic, at: 0x15)
+        data.writeU16LE(tokRequest, at: 0x1A)
+        data.writeU32LE(token, at: 0x1C)
+        data.writeU32LE(responseCode, at: 0x30)
+        return data
+    }
+
+    private func makeCapabilities(senderID: UInt32, receiverID: UInt32) -> Data {
+        let total = RSBA1Constants.capabilitiesHeaderSize + RSBA1Constants.radioCapSize
+        var data = RSBA1OuterHeader(
+            length: UInt32(total),
+            type: RSBA1Constants.pktTypeData,
+            sequence: nextControlSeq(),
+            senderID: senderID,
+            receiverID: receiverID
+        ).encode(totalLength: total)
+        data.writeU16BE(1, at: 0x40)
+        let base = RSBA1Constants.capabilitiesHeaderSize
+        data.writeBytes((0..<16).map { UInt8($0 + 1) }, at: base)
+        data.writeBytes(advertisedName.utf8.prefix(31), at: base + 0x10)
+        data.writeBytes("Audio".utf8, at: base + 0x30)
+        data.writeU8(advertisedCIVAddress, at: base + 0x52)
+        data.writeU16LE(0x00FF, at: base + 0x53)
+        data.writeU16LE(0x00FF, at: base + 0x55)
+        data.writeU32BE(115_200, at: base + 0x5A)
+        return data
+    }
+
+    private func makeConnInfoNotice(
+        senderID: UInt32,
+        receiverID: UInt32,
+        seq: UInt16,
+        tokRequest: UInt16,
+        token: UInt32,
+        isBusy: Bool,
+        computerName: String
+    ) -> Data {
+        var data = RSBA1OuterHeader(
+            length: UInt32(RSBA1Constants.connInfoSize),
+            type: RSBA1Constants.pktTypeData,
+            sequence: seq,
+            senderID: senderID,
+            receiverID: receiverID
+        ).encode(totalLength: RSBA1Constants.connInfoSize)
+        data.writeU8(0x02, at: 0x14)
+        data.writeU16LE(tokRequest, at: 0x1A)
+        data.writeU32LE(token, at: 0x1C)
+        data.writeBytes(advertisedName.utf8.prefix(31), at: 0x40)
+        data.writeU32LE(isBusy ? 1 : 0, at: 0x60)
+        data.writeBytes(computerName.utf8.prefix(15), at: 0x64)
+        return data
+    }
+
+    private func makeStreamStatus(
+        senderID: UInt32,
+        receiverID: UInt32,
+        civPort: UInt16,
+        audioPort: UInt16
+    ) -> Data {
+        var data = RSBA1OuterHeader(
+            length: UInt32(RSBA1Constants.statusSize),
+            type: RSBA1Constants.pktTypeData,
+            sequence: nextControlSeq(),
+            senderID: senderID,
+            receiverID: receiverID
+        ).encode(totalLength: RSBA1Constants.statusSize)
+        data.writeU32LE(0, at: 0x30)
+        data.writeU8(0x00, at: 0x40)
+        data.writeU16BE(civPort, at: 0x42)
+        data.writeU16BE(audioPort, at: 0x46)
+        return data
+    }
+}
+
+private final class SocketQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sockets: [any UDPDatagramSocket] = []
+
+    func enqueue(_ items: [any UDPDatagramSocket]) {
+        lock.lock()
+        defer { lock.unlock() }
+        sockets.append(contentsOf: items)
+    }
+
+    func dequeue() -> any UDPDatagramSocket {
+        lock.lock()
+        defer { lock.unlock() }
+        return sockets.removeFirst()
+    }
+}

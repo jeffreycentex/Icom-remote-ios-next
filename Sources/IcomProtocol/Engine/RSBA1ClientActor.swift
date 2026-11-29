@@ -46,34 +46,1676 @@ public struct RSBA1TimingConfig: Sendable {
     public static let standard = RSBA1TimingConfig()
 }
 
+/// Deterministic RS-BA1 session engine coordinating UDP streams, CI-V transactions,
+/// durable modulation/tune journaling, PTT unlock gating, and TX/RX audio framing.
 public actor RSBA1ClientActor: RadioClientProtocol {
     public nonisolated let events: AsyncStream<RadioClientEvent>
     public nonisolated let rxAudioFrames: AsyncStream<Data>
+
+    private let socketFactory: UDPDatagramSocketFactory
+    private let restoreStore: RestoreStore
+    private let timing: RSBA1TimingConfig
+    private let eventContinuation: AsyncStream<RadioClientEvent>.Continuation
+    private let rxAudioContinuation: AsyncStream<Data>.Continuation
+
+    private var state = RadioState()
+    func currentState() -> RadioState { state }
+    private var activeConfig: RadioConnectionConfig?
+    private var encodedUsername = Data()
+    private var managesDataModPref = true
+    private var managesVoiceModPref = true
+
+    private var controlStream: UDPStreamActor?
+    private var civStream: UDPStreamActor?
+    private var audioStream: UDPStreamActor?
+    private var civEngine: CIVCommandEngine?
+    private var civDefragmenter = CIVStreamDefragmenter(radioAddress: 0xB6)
+
+    private var controlInnerSeq: UInt16 = 0x0030
+    private var civSendSeq: UInt16 = 0
+    private var txAudioSeq: UInt16 = 0
+    private var tokRequest: UInt16 = 0
+    private var token: UInt32 = 0
+
+    private var ownsVoicePTT = false
+    private var ownsToneTune = false
+    private var tuneCancelled = false
+    private var isDisconnecting = false
+    private var txPCMBuffer = Data()
+
+    private var lastCIVReceivedAt: ContinuousClock.Instant = .now
+    private var lastAudioReceivedAt: ContinuousClock.Instant = .now
+
+    private var controlEventTask: Task<Void, Never>?
+    private var civEventTask: Task<Void, Never>?
+    private var audioEventTask: Task<Void, Never>?
+    private var tokenRenewalTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+    private var pttTimeoutTask: Task<Void, Never>?
+    private var tuneSleepTask: Task<Void, Never>?
+
+    // MARK: - Handshake Synchronization (Zero Polling)
+
+    private enum HandshakeStage: Equatable {
+        case idle
+        case awaitingLogin(expectedTokRequest: UInt16)
+        case awaitingAuthAndCaps(RadioConnectionConfig)
+        case awaitingStreamGrant(RadioConnectionConfig)
+        case ready
+    }
+
+    private enum StreamGrant {
+        case ports(civ: UInt16, audio: UInt16)
+    }
+
+    private struct HandshakeWaiter {
+        let id: UUID
+        let timeoutTask: Task<Void, Never>
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private var handshakeStage: HandshakeStage = .idle
+    private var loginReply: RSBA1Packet.LoginResponse?
+    private var authOK = false
+    private var discoveredRadio: RSBA1Packet.DiscoveredRadio?
+    private var streamGrant: StreamGrant?
+    private var pendingHandshakeError: RadioClientError?
+    private var handshakeWaiter: HandshakeWaiter?
 
     public init(
         socketFactory: @escaping UDPDatagramSocketFactory = { NWDatagramSocket() },
         restoreStore: RestoreStore = RestoreStore(),
         timing: RSBA1TimingConfig = .standard
     ) {
+        self.socketFactory = socketFactory
+        self.restoreStore = restoreStore
+        self.timing = timing
         let ev = AsyncStream<RadioClientEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
         let rx = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(32))
         self.events = ev.stream
+        self.eventContinuation = ev.continuation
         self.rxAudioFrames = rx.stream
-        _ = socketFactory
-        _ = restoreStore
-        _ = timing
+        self.rxAudioContinuation = rx.continuation
     }
 
-    public func connect(config: RadioConnectionConfig) async throws {}
-    public func disconnect() async {}
-    public func setFrequencyHz(_ hz: UInt64) async throws {}
-    public func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async throws {}
-    public func setRFPowerPercent(_ percent: Int) async throws {}
-    public func setModulationManagement(_ path: ModulationPath, enabled: Bool) async throws {}
-    public func setPTTArmed(_ armed: Bool) async throws {}
-    public func startPTT() async throws {}
-    public func stopPTT(reason: String, forceRadioUnkey: Bool) async {}
-    public func sendTxPCM48kMono16(_ pcmData: Data) async throws {}
-    public func runTune(_ kind: TuneKind) async throws {}
-    public func cancelTune() async {}
+    // MARK: - Connection Lifecycle
+
+    public func connect(config: RadioConnectionConfig) async throws {
+        if state.phase != .disconnected || controlStream != nil {
+            await disconnect()
+        }
+
+        do {
+            state = RadioState()
+            state.managesDataMod = managesDataModPref
+            state.managesVoiceMod = managesVoiceModPref
+            state.phase = .connecting
+            state.civAddress = config.profile.defaultCIVAddress
+            state.statusMessage = "Connecting to \(config.host)..."
+            publishState()
+
+            let encodedUser = try Passcode.encode(config.username)
+            let encodedPass = try Passcode.encode(config.password)
+            self.activeConfig = config
+            self.encodedUsername = encodedUser
+
+            let control = UDPStreamActor(config: timing.streamConfigProvider(.control), socket: socketFactory())
+            let civ = UDPStreamActor(config: timing.streamConfigProvider(.civ), socket: socketFactory())
+            let audio = UDPStreamActor(config: timing.streamConfigProvider(.audio), socket: socketFactory())
+            self.controlStream = control
+            self.civStream = civ
+            self.audioStream = audio
+
+            let civLocalPort = try await civ.bindLocal(port: 0)
+            let audioLocalPort = try await audio.bindLocal(port: 0)
+
+            try await control.start(host: config.host, remotePort: config.controlPort)
+            startControlConsumer(control)
+
+            resetHandshakeProgress()
+            controlInnerSeq = 0x0030
+            civSendSeq = 0
+            txAudioSeq = 0
+            tokRequest = UInt16.random(in: 1...UInt16.max)
+            token = 0
+
+            let controlLocalSID = await control.localSID
+            let controlRemoteSID = await control.remoteSID
+
+            // 1. Login
+            handshakeStage = .awaitingLogin(expectedTokRequest: tokRequest)
+            let loginPkt = RSBA1Packet.login(
+                senderID: controlLocalSID,
+                receiverID: controlRemoteSID,
+                innerSeq: nextControlInnerSeq(),
+                tokRequest: tokRequest,
+                encodedUsername: encodedUser,
+                encodedPassword: encodedPass,
+                clientName: config.clientName
+            )
+            try await control.sendTracked(loginPkt)
+            try await waitForHandshake(timeout: timing.loginTimeout, timeoutMessage: "Timed out waiting for login response") {
+                loginReply != nil
+            }
+            guard let login = loginReply else {
+                throw RadioClientError.handshakeTimeout("Missing login response")
+            }
+            token = login.token
+
+            // 2. Token Ack (0x02) + Token Auth (0x05) & Capabilities (order-independent)
+            handshakeStage = .awaitingAuthAndCaps(config)
+            let tokenAck = RSBA1Packet.tokenRequest(
+                senderID: controlLocalSID,
+                receiverID: controlRemoteSID,
+                magic: RSBA1Constants.tokenAckMagic,
+                innerSeq: nextControlInnerSeq(),
+                tokRequest: tokRequest,
+                token: token
+            )
+            let tokenAuth = RSBA1Packet.tokenRequest(
+                senderID: controlLocalSID,
+                receiverID: controlRemoteSID,
+                magic: RSBA1Constants.tokenRenewMagic,
+                innerSeq: nextControlInnerSeq(),
+                tokRequest: tokRequest,
+                token: token
+            )
+            try await control.sendTracked(tokenAck)
+            try await control.sendTracked(tokenAuth)
+            try await waitForHandshake(timeout: timing.streamGrantTimeout, timeoutMessage: "Timed out waiting for authorization and capabilities") {
+                authOK && discoveredRadio != nil
+            }
+            guard let radio = discoveredRadio else {
+                throw RadioClientError.handshakeTimeout("Missing radio capabilities")
+            }
+
+            // 3. Stream Request & Grant (0x50 StreamStatus or 0x90 ConnInfoNotice)
+            handshakeStage = .awaitingStreamGrant(config)
+            let currentLocalSID = await control.localSID
+            let currentRemoteSID = await control.remoteSID
+            let streamReq = RSBA1Packet.streamRequest(
+                senderID: currentLocalSID,
+                receiverID: currentRemoteSID,
+                innerSeq: nextControlInnerSeq(),
+                tokRequest: tokRequest,
+                token: token,
+                radio: radio,
+                encodedUsername: encodedUser,
+                civLocalPort: civLocalPort,
+                audioLocalPort: audioLocalPort
+            )
+            try await control.sendTracked(streamReq)
+            try await waitForHandshake(timeout: timing.streamGrantTimeout, timeoutMessage: "Timed out waiting for stream grant") {
+                streamGrant != nil
+            }
+            guard case .ports(let grantedCIVPort, let grantedAudioPort) = streamGrant else {
+                throw RadioClientError.handshakeTimeout("Missing stream grant")
+            }
+            handshakeStage = .ready
+
+            // 4. Start CI-V & Audio Streams
+            let radioAddress = radio.civAddress != 0 ? radio.civAddress : config.profile.defaultCIVAddress
+            state.civAddress = radioAddress
+            civDefragmenter = CIVStreamDefragmenter(radioAddress: radioAddress)
+            let minPace: Duration = timing.civRetryInterval < .milliseconds(100) ? .milliseconds(2) : .milliseconds(20)
+            civEngine = CIVCommandEngine(retryInterval: timing.civRetryInterval, maxAttempts: 3, minimumPace: minPace)
+
+            try await civ.start(host: config.host, remotePort: grantedCIVPort)
+            try await audio.start(host: config.host, remotePort: grantedAudioPort)
+            let now = ContinuousClock.now
+            lastCIVReceivedAt = now
+            lastAudioReceivedAt = now
+            startCIVConsumer(civ)
+            startAudioConsumer(audio)
+
+            let civOpen = RSBA1Packet.civOpenClose(
+                senderID: await civ.localSID,
+                receiverID: await civ.remoteSID,
+                sendSeq: nextCIVSeq(),
+                isClose: false,
+                openMagic: 0x04
+            )
+            try await civ.sendTracked(civOpen)
+
+            // 5. Initial Transceiver State, Unkey Safety, Crash Recovery & Modulation Setup
+            try await queryInitialState()
+            if state.isTransmitting {
+                _ = try await executeCIV([0x1C, 0x00, 0x00]) { frame in
+                    frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+                }
+                _ = try await executeCIV([0x1C, 0x00]) { frame in
+                    Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00)
+                }
+                state.isTransmitting = false
+            }
+
+            try await restorePendingTuneIfNeeded(config: config)
+            try await configureModulationPathsOnConnect(config: config)
+
+            state.isPTTArmed = false
+            state.phase = .ready
+            state.connectedRadioName = radio.name
+            state.statusMessage = "Connected to \(radio.name)"
+            publishState()
+
+            startSessionLoops()
+        } catch {
+            await cleanupAfterConnectFailure(error)
+            throw error
+        }
+    }
+
+    public func disconnect() async {
+        guard !isDisconnecting else { return }
+        isDisconnecting = true
+        defer { isDisconnecting = false }
+
+        cancelSessionTasks()
+        tuneCancelled = true
+        tuneSleepTask?.cancel()
+        tuneSleepTask = nil
+        failHandshakeWaiter(with: RadioClientError.cancelled)
+
+        let hadOpenSession = state.phase.hasOpenSession
+        if hadOpenSession {
+            state.phase = .disconnecting
+            state.statusMessage = "Disconnecting..."
+            publishState()
+
+            if ownsVoicePTT || state.transmitUncertain {
+                await stopPTT(reason: "Disconnected", forceRadioUnkey: ownsVoicePTT)
+            }
+            if ownsToneTune {
+                ownsToneTune = false
+                _ = try? await executeCIV([0x1C, 0x00, 0x00]) { frame in
+                    frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+                }
+            }
+            if let config = activeConfig {
+                try? await restorePendingTuneIfNeeded(config: config)
+                await restoreModulationPathsOnDisconnect(config: config)
+            }
+            if let civ = civStream {
+                let closePkt = RSBA1Packet.civOpenClose(
+                    senderID: await civ.localSID,
+                    receiverID: await civ.remoteSID,
+                    sendSeq: nextCIVSeq(),
+                    isClose: true
+                )
+                try? await civ.sendTracked(closePkt)
+            }
+        }
+
+        await civEngine?.cancelAll()
+        civEngine = nil
+
+        audioEventTask?.cancel()
+        audioEventTask = nil
+        civEventTask?.cancel()
+        civEventTask = nil
+        controlEventTask?.cancel()
+        controlEventTask = nil
+
+        if let audio = audioStream {
+            await audio.stop(sendDisconnect: true)
+            audioStream = nil
+        }
+        if let civ = civStream {
+            await civ.stop(sendDisconnect: true)
+            civStream = nil
+        }
+        if let control = controlStream {
+            if token != 0 {
+                let removeToken = RSBA1Packet.tokenRequest(
+                    senderID: await control.localSID,
+                    receiverID: await control.remoteSID,
+                    magic: RSBA1Constants.tokenRemoveMagic,
+                    innerSeq: nextControlInnerSeq(),
+                    tokRequest: tokRequest,
+                    token: token
+                )
+                try? await control.sendTracked(removeToken)
+            }
+            await control.stop(sendDisconnect: true)
+            controlStream = nil
+        }
+
+        activeConfig = nil
+        encodedUsername = Data()
+        txPCMBuffer.removeAll()
+        ownsVoicePTT = false
+        ownsToneTune = false
+        token = 0
+        handshakeStage = .idle
+        state = RadioState()
+        state.managesDataMod = managesDataModPref
+        state.managesVoiceMod = managesVoiceModPref
+        publishState()
+    }
+
+    // MARK: - Transceiver Controls
+
+    public func setFrequencyHz(_ hz: UInt64) async throws {
+        let config = try requireReadyForControl()
+        guard (config.profile.minFrequencyHz...config.profile.maxFrequencyHz).contains(hz) else {
+            throw RadioClientError.invalidInput("Frequency \(hz) Hz is outside \(config.profile.name) range")
+        }
+        let payload = [UInt8(0x05)] + CIVCodec.encodeFrequencyHz(hz)
+        _ = try await executeCIV(payload) { frame in
+            frame.isAck || frame.command == 0x00 || frame.command == 0x03
+        }
+        state.frequencyHz = hz
+        publishState()
+    }
+
+    public func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async throws {
+        _ = try requireReadyForControl()
+        guard (1...3).contains(filter) else {
+            throw RadioClientError.invalidInput("IF filter must be 1, 2, or 3")
+        }
+        _ = try await executeCIV([0x06, mode.civCode, UInt8(filter)]) { frame in
+            frame.isAck || frame.command == 0x01 || frame.command == 0x04
+        }
+        let dataCmd: [UInt8] = dataMode ? [0x1A, 0x06, 0x01, UInt8(filter)] : [0x1A, 0x06, 0x00, 0x00]
+        _ = try await executeCIV(dataCmd) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+        }
+        state.mode = mode
+        state.unsupportedModeCode = nil
+        state.dataMode = dataMode
+        state.filter = filter
+        disarmIfVoicePathInvalid()
+        publishState()
+    }
+
+    public func setRFPowerPercent(_ percent: Int) async throws {
+        _ = try requireReadyForControl()
+        guard (0...100).contains(percent) else {
+            throw RadioClientError.invalidInput("RF power must be 0...100%")
+        }
+        let raw = UInt8((Double(percent) / 100.0 * 255.0).rounded())
+        let payload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(raw)
+        _ = try await executeCIV(payload) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
+        }
+        state.rfPowerRaw = raw
+        state.rfPowerPercent = percent
+        publishState()
+    }
+
+    public func setModulationManagement(_ path: ModulationPath, enabled: Bool) async throws {
+        switch path {
+        case .data:
+            managesDataModPref = enabled
+            state.managesDataMod = enabled
+        case .voice:
+            managesVoiceModPref = enabled
+            state.managesVoiceMod = enabled
+        }
+        guard activeConfig != nil, state.phase.hasOpenSession else {
+            publishState()
+            return
+        }
+        let config = try requireReadyForControl()
+        try await syncModulationPath(path, enabled: enabled, config: config)
+        refreshModRestorePending(config: config)
+        disarmIfVoicePathInvalid()
+        publishState()
+    }
+
+    // MARK: - PTT Unlock Gate & TX Audio
+
+    public func setPTTArmed(_ armed: Bool) async throws {
+        if !armed {
+            state.isPTTArmed = false
+            if ownsVoicePTT {
+                await stopPTT(reason: "Voice PTT disarmed", forceRadioUnkey: false)
+            } else {
+                publishState()
+            }
+            return
+        }
+
+        let config = try requireVoiceTransmitPrerequisites()
+        try verifyActiveVoicePath(config: config)
+        state.isPTTArmed = true
+        publishState()
+    }
+
+    public func startPTT() async throws {
+        guard state.isPTTArmed else {
+            throw RadioClientError.transmitLocked("Voice PTT is locked. Enable Arm Voice first.")
+        }
+        let config = try requireVoiceTransmitPrerequisites()
+        try verifyActiveVoicePath(config: config)
+
+        _ = try await executeCIV([0x1C, 0x00, 0x01]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x01)
+        }
+
+        // Re-check in case disconnect/disarm occurred while awaiting CI-V reply.
+        guard state.phase == .ready, state.isPTTArmed else {
+            _ = try? await executeCIV([0x1C, 0x00, 0x00]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+            }
+            throw RadioClientError.transmitLocked("Voice PTT was disarmed")
+        }
+
+        ownsVoicePTT = true
+        state.isTransmitting = true
+        state.hasTxMeters = false
+        state.phase = .transmitting
+        txPCMBuffer.removeAll(keepingCapacity: true)
+        publishState()
+
+        pttTimeoutTask?.cancel()
+        let maxDuration = timing.maxTransmitDuration
+        pttTimeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: maxDuration)
+            } catch {
+                return
+            }
+            await self?.handleMaxTransmitReached()
+        }
+    }
+
+    public func stopPTT(reason: String, forceRadioUnkey: Bool) async {
+        pttTimeoutTask?.cancel()
+        pttTimeoutTask = nil
+        txPCMBuffer.removeAll(keepingCapacity: true)
+
+        let shouldUnkey = ownsVoicePTT || state.transmitUncertain || forceRadioUnkey
+        ownsVoicePTT = false
+        if forceRadioUnkey {
+            state.isPTTArmed = false
+        }
+
+        guard shouldUnkey else {
+            publishState()
+            return
+        }
+
+        do {
+            _ = try await executeCIV([0x1C, 0x00, 0x00]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+            }
+            state.isTransmitting = false
+            state.transmitUncertain = false
+            if state.phase == .transmitting {
+                state.phase = .ready
+            }
+            state.statusMessage = reason
+            publishState()
+        } catch {
+            state.transmitUncertain = true
+            state.isPTTArmed = false
+            if state.phase == .transmitting {
+                state.phase = .ready
+            }
+            publishState()
+            eventContinuation.yield(.error(.commandTimeout("Transmitter release unconfirmed")))
+        }
+    }
+
+    public func sendTxPCM48kMono16(_ pcmData: Data) async throws {
+        guard (ownsVoicePTT && state.isPTTArmed) || ownsToneTune else {
+            throw RadioClientError.transmitLocked("Transmit is not active")
+        }
+        guard !pcmData.isEmpty && pcmData.count.isMultiple(of: 2) && pcmData.count <= 19_200 else {
+            throw RadioClientError.invalidInput("Invalid TX PCM chunk size")
+        }
+        guard let audioStream else {
+            throw RadioClientError.disconnected("Audio stream is not open")
+        }
+
+        txPCMBuffer.append(pcmData)
+        let localSID = await audioStream.localSID
+        let remoteSID = await audioStream.remoteSID
+
+        while txPCMBuffer.count >= RSBA1Constants.txPCMFrameBytes {
+            let chunk = Data(txPCMBuffer.prefix(RSBA1Constants.txPCMFrameBytes))
+            txPCMBuffer.removeFirst(RSBA1Constants.txPCMFrameBytes)
+            let split = try RSBA1Packet.splitTxPCMFrame1920(
+                chunk,
+                senderID: localSID,
+                receiverID: remoteSID,
+                startingAudioSeq: txAudioSeq
+            )
+            txAudioSeq = split.nextAudioSeq
+            try await audioStream.sendTracked(split.part1)
+            try await audioStream.sendTracked(split.part2)
+        }
+    }
+
+    // MARK: - Antenna Tuning
+
+    public func runTune(_ kind: TuneKind) async throws {
+        let config = try requireReadyForControl()
+        guard !state.isTransmitting, !state.transmitUncertain else {
+            throw RadioClientError.transmitLocked("Cannot tune while transmitting")
+        }
+        if (kind == .lowPower || kind == .powered) && !config.profile.supportsToneTuning {
+            throw RadioClientError.invalidInput("Tone tuning is only supported on IC-7300MK2")
+        }
+
+        state.isPTTArmed = false
+        state.isTuning = true
+        state.phase = .tuning
+        tuneCancelled = false
+        publishState()
+
+        defer {
+            state.isTuning = false
+            if state.phase == .tuning {
+                state.phase = .ready
+            }
+            tuneSleepTask = nil
+            publishState()
+        }
+
+        switch kind {
+        case .auto:
+            _ = try await executeCIV([0x1C, 0x01, 0x02]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
+            }
+            let deadline = ContinuousClock.now.advanced(by: timing.autoTuneTimeout)
+            while !tuneCancelled && ContinuousClock.now < deadline {
+                try await sleepTune(for: .milliseconds(250))
+                if tuneCancelled { break }
+                let reply = try await executeCIV([0x1C, 0x01]) { frame in
+                    Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
+                }
+                if reply.payload.count >= 3, reply.payload[reply.payload.startIndex + 2] != 0x02 {
+                    break
+                }
+            }
+            if tuneCancelled {
+                _ = try? await executeCIV([0x1C, 0x01, 0x01]) { frame in
+                    frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
+                }
+            }
+
+        case .powered:
+            try await executeToneTune(config: config, lowPower: false)
+
+        case .lowPower:
+            try await executeToneTune(config: config, lowPower: true)
+        }
+    }
+
+    public func cancelTune() async {
+        tuneCancelled = true
+        tuneSleepTask?.cancel()
+    }
+
+    // MARK: - Handshake & Inbound Control Handling
+
+    private func resetHandshakeProgress() {
+        failHandshakeWaiter(with: RadioClientError.cancelled)
+        handshakeStage = .idle
+        loginReply = nil
+        authOK = false
+        discoveredRadio = nil
+        streamGrant = nil
+        pendingHandshakeError = nil
+    }
+
+    private func waitForHandshake(
+        timeout: Duration,
+        timeoutMessage: String,
+        isSatisfied: () -> Bool
+    ) async throws {
+        if let err = pendingHandshakeError {
+            pendingHandshakeError = nil
+            throw err
+        }
+        if isSatisfied() {
+            return
+        }
+
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if let err = pendingHandshakeError {
+                    pendingHandshakeError = nil
+                    continuation.resume(throwing: err)
+                    return
+                }
+                if isSatisfied() {
+                    continuation.resume()
+                    return
+                }
+                let timeoutTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    await self?.timeoutHandshakeWaiter(id: waiterID, message: timeoutMessage)
+                }
+                self.handshakeWaiter = HandshakeWaiter(id: waiterID, timeoutTask: timeoutTask, continuation: continuation)
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelHandshakeWaiter(id: waiterID)
+            }
+        }
+    }
+
+    private func completeHandshakeWaiterIfSatisfied() {
+        guard let waiter = handshakeWaiter else { return }
+        if let err = pendingHandshakeError {
+            pendingHandshakeError = nil
+            handshakeWaiter = nil
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: err)
+            return
+        }
+        let satisfied: Bool
+        switch handshakeStage {
+        case .awaitingLogin:
+            satisfied = loginReply != nil
+        case .awaitingAuthAndCaps:
+            satisfied = authOK && discoveredRadio != nil
+        case .awaitingStreamGrant:
+            satisfied = streamGrant != nil
+        case .idle, .ready:
+            satisfied = false
+        }
+        if satisfied {
+            handshakeWaiter = nil
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume()
+        }
+    }
+
+    private func failHandshakeWaiter(with error: RadioClientError) {
+        if let waiter = handshakeWaiter {
+            handshakeWaiter = nil
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: error)
+        } else {
+            pendingHandshakeError = error
+        }
+    }
+
+    private func timeoutHandshakeWaiter(id: UUID, message: String) {
+        guard let waiter = handshakeWaiter, waiter.id == id else { return }
+        handshakeWaiter = nil
+        waiter.continuation.resume(throwing: RadioClientError.handshakeTimeout(message))
+    }
+
+    private func cancelHandshakeWaiter(id: UUID) {
+        guard let waiter = handshakeWaiter, waiter.id == id else { return }
+        handshakeWaiter = nil
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(throwing: RadioClientError.cancelled)
+    }
+
+    private func startControlConsumer(_ stream: UDPStreamActor) {
+        controlEventTask?.cancel()
+        controlEventTask = Task { [weak self] in
+            for await event in stream.events {
+                if Task.isCancelled { break }
+                await self?.handleControlStreamEvent(event)
+            }
+        }
+    }
+
+    private func handleControlStreamEvent(_ event: UDPStreamEvent) async {
+        switch event {
+        case .payload(let pkt):
+            await handleControlPayload(pkt)
+        case .rttUpdated(let ms):
+            state.rttMilliseconds = ms
+            publishState()
+        case .remoteDisconnected, .socketClosed:
+            if handshakeStage != .ready && handshakeStage != .idle {
+                failHandshakeWaiter(with: .disconnected("Control stream closed"))
+            } else if state.phase.hasOpenSession && !isDisconnecting {
+                eventContinuation.yield(.error(.disconnected("Radio closed control connection")))
+                await disconnect()
+            }
+        }
+    }
+
+    private func handleControlPayload(_ pkt: Data) async {
+        // 1. Login Response (0x60)
+        if let login = RSBA1Packet.LoginResponse.parse(pkt) {
+            if case .awaitingLogin(let expectedTok) = handshakeStage {
+                if login.isAuthFailure {
+                    failHandshakeWaiter(with: .authenticationFailed)
+                    return
+                }
+                if login.tokRequest == expectedTok {
+                    loginReply = login
+                    completeHandshakeWaiterIfSatisfied()
+                }
+            }
+            return
+        }
+
+        // 2. Token Response (0x40)
+        if let resp = RSBA1Packet.TokenResponse.parse(pkt) {
+            if resp.requestReply == 0x02 && resp.requestType == RSBA1Constants.tokenRenewMagic {
+                switch handshakeStage {
+                case .awaitingAuthAndCaps:
+                    if resp.isRejected {
+                        failHandshakeWaiter(with: .authenticationFailed)
+                    } else if resp.responseCode == 0 {
+                        authOK = true
+                        completeHandshakeWaiterIfSatisfied()
+                    }
+                case .ready:
+                    if resp.isRejected {
+                        await handleRejectedTokenRenewal(resp)
+                    }
+                default:
+                    break
+                }
+            }
+            return
+        }
+
+        // 3. Capabilities (0x42 + N * 0x66)
+        if let radios = RSBA1Packet.parseCapabilities(pkt) {
+            if case .awaitingAuthAndCaps(let config) = handshakeStage {
+                if let match = Self.matchRadio(radios, profile: config.profile) {
+                    discoveredRadio = match
+                    completeHandshakeWaiterIfSatisfied()
+                } else {
+                    failHandshakeWaiter(with: .protocolError("No matching \(config.profile.name) radio found"))
+                }
+            }
+            return
+        }
+
+        // 4. ConnInfoNotice (0x90)
+        if let notice = RSBA1Packet.ConnInfoNotice.parse(pkt) {
+            switch handshakeStage {
+            case .awaitingLogin, .awaitingAuthAndCaps:
+                if notice.isBusy,
+                   let config = activeConfig,
+                   !notice.computerName.isEmpty,
+                   notice.computerName != config.clientName,
+                   let control = controlStream
+                {
+                    let idle = RSBA1Packet.control(
+                        type: RSBA1Constants.pktTypeData,
+                        sequence: notice.sequence,
+                        senderID: await control.localSID,
+                        receiverID: await control.remoteSID
+                    )
+                    try? await control.sendUntracked(idle)
+                    failHandshakeWaiter(with: .radioBusy(notice.computerName))
+                }
+            case .awaitingStreamGrant(let config):
+                guard notice.isBusy else { return }
+                if notice.computerName == config.clientName || notice.computerName.isEmpty {
+                    if let control = controlStream {
+                        await control.updateSessionIDs(localSID: notice.receiverID, remoteSID: notice.senderID)
+                    }
+                    tokRequest = notice.tokRequest
+                    token = notice.token
+                    streamGrant = .ports(civ: config.defaultCIVPort, audio: config.defaultAudioPort)
+                    completeHandshakeWaiterIfSatisfied()
+                } else {
+                    if let control = controlStream {
+                        let idle = RSBA1Packet.control(
+                            type: RSBA1Constants.pktTypeData,
+                            sequence: notice.sequence,
+                            senderID: await control.localSID,
+                            receiverID: await control.remoteSID
+                        )
+                        try? await control.sendUntracked(idle)
+                    }
+                    failHandshakeWaiter(with: .radioBusy(notice.computerName))
+                }
+            default:
+                break
+            }
+            return
+        }
+
+        // 5. StreamStatusPacket (0x50)
+        if let status = RSBA1Packet.StreamStatusPacket.parse(pkt) {
+            if case .awaitingStreamGrant(let config) = handshakeStage {
+                if status.isRejected {
+                    failHandshakeWaiter(with: .protocolError("Radio rejected stream request"))
+                } else if status.isDisconnected {
+                    failHandshakeWaiter(with: .disconnected("Radio disconnected"))
+                } else {
+                    let civPort = status.civPort != 0 ? status.civPort : config.defaultCIVPort
+                    let audioPort = status.audioPort != 0 ? status.audioPort : config.defaultAudioPort
+                    streamGrant = .ports(civ: civPort, audio: audioPort)
+                    completeHandshakeWaiterIfSatisfied()
+                }
+            } else if handshakeStage == .ready {
+                if status.isRejected {
+                    eventContinuation.yield(.error(.protocolError("Radio rejected stream request")))
+                } else if status.isDisconnected && !isDisconnecting {
+                    eventContinuation.yield(.error(.disconnected("Radio disconnected")))
+                    await disconnect()
+                }
+            }
+            return
+        }
+    }
+
+    private func handleRejectedTokenRenewal(_ resp: RSBA1Packet.TokenResponse) async {
+        guard let control = controlStream,
+              let radio = discoveredRadio,
+              let civ = civStream,
+              let audio = audioStream
+        else {
+            return
+        }
+        tokRequest = resp.tokRequest
+        token = resp.token
+        if resp.receiverID != 0 || resp.senderID != 0 {
+            await control.updateSessionIDs(localSID: resp.receiverID, remoteSID: resp.senderID)
+        }
+        let req = RSBA1Packet.streamRequest(
+            senderID: await control.localSID,
+            receiverID: await control.remoteSID,
+            innerSeq: nextControlInnerSeq(),
+            tokRequest: tokRequest,
+            token: token,
+            radio: radio,
+            encodedUsername: encodedUsername,
+            civLocalPort: await civ.boundLocalPort,
+            audioLocalPort: await audio.boundLocalPort
+        )
+        try? await control.sendTracked(req)
+        eventContinuation.yield(.log("Token renewal rejected; re-sent stream request"))
+    }
+
+    private static func matchRadio(
+        _ radios: [RSBA1Packet.DiscoveredRadio],
+        profile: RadioProfile
+    ) -> RSBA1Packet.DiscoveredRadio? {
+        radios.first { radio in
+            radio.name == profile.name
+                || radio.name.hasSuffix(profile.name)
+                || (radios.count == 1 && radio.civAddress == profile.defaultCIVAddress)
+        }
+    }
+
+    // MARK: - CI-V & Audio Consumers + Session Loops
+
+    private func startCIVConsumer(_ stream: UDPStreamActor) {
+        civEventTask?.cancel()
+        civEventTask = Task { [weak self] in
+            for await event in stream.events {
+                if Task.isCancelled { break }
+                await self?.handleCIVStreamEvent(event)
+            }
+        }
+    }
+
+    private func handleCIVStreamEvent(_ event: UDPStreamEvent) async {
+        switch event {
+        case .payload(let pkt):
+            guard let civBytes = RSBA1Packet.parseCIVData(pkt) else { return }
+            lastCIVReceivedAt = .now
+            let frames = civDefragmenter.feed(civBytes)
+            for frame in frames {
+                handleInboundCIVFrame(frame)
+                await civEngine?.ingest(frame)
+            }
+        case .remoteDisconnected, .socketClosed:
+            if state.phase.hasOpenSession && !isDisconnecting {
+                eventContinuation.yield(.error(.disconnected("CI-V stream closed")))
+                await disconnect()
+            }
+        case .rttUpdated:
+            break
+        }
+    }
+
+    private func startAudioConsumer(_ stream: UDPStreamActor) {
+        audioEventTask?.cancel()
+        audioEventTask = Task { [weak self] in
+            for await event in stream.events {
+                if Task.isCancelled { break }
+                await self?.handleAudioStreamEvent(event)
+            }
+        }
+    }
+
+    private func handleAudioStreamEvent(_ event: UDPStreamEvent) async {
+        switch event {
+        case .payload(let pkt):
+            guard let pcm = RSBA1Packet.parseAudioPayload(pkt) else { return }
+            lastAudioReceivedAt = .now
+            rxAudioContinuation.yield(pcm)
+        case .remoteDisconnected, .socketClosed:
+            if state.phase.hasOpenSession && !isDisconnecting {
+                eventContinuation.yield(.error(.disconnected("Audio stream closed")))
+                await disconnect()
+            }
+        case .rttUpdated:
+            break
+        }
+    }
+
+    private func handleInboundCIVFrame(_ frame: CIVFrame) {
+        guard !frame.isAck && !frame.isNak else { return }
+        let idx = frame.payload.startIndex
+        let prevUnsupported = state.unsupportedModeCode
+        let prevDataMode = state.dataMode
+        var changed = false
+
+        switch frame.command {
+        case 0x00, 0x03:
+            guard frame.payload.count >= 6 else { break }
+            if let hz = CIVCodec.decodeFrequencyHz(Data(frame.payload.dropFirst().prefix(5))), state.frequencyHz != hz {
+                state.frequencyHz = hz
+                changed = true
+            }
+        case 0x01, 0x04:
+            guard frame.payload.count >= 2 else { break }
+            let modeByte = frame.payload[idx + 1]
+            if let mode = RadioMode(civCode: modeByte) {
+                if state.mode != mode || state.unsupportedModeCode != nil {
+                    state.mode = mode
+                    state.unsupportedModeCode = nil
+                    changed = true
+                }
+            } else if state.unsupportedModeCode != modeByte {
+                state.unsupportedModeCode = modeByte
+                changed = true
+            }
+            if frame.payload.count >= 3 {
+                let filter = Int(frame.payload[idx + 2])
+                if state.filter != filter {
+                    state.filter = filter
+                    changed = true
+                }
+            }
+        case 0x1A where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x06:
+            let dataMode = frame.payload[idx + 2] != 0
+            if state.dataMode != dataMode {
+                state.dataMode = dataMode
+                changed = true
+            }
+        case 0x1C where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x00:
+            let tx = frame.payload[idx + 2] != 0
+            if state.isTransmitting != tx {
+                state.isTransmitting = tx
+                changed = true
+            }
+        case 0x1C where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x01:
+            let tuner = Int(frame.payload[idx + 2])
+            if state.tunerState != tuner {
+                state.tunerState = tuner
+                changed = true
+            }
+        case 0x14 where frame.payload.count >= 4 && frame.payload[idx + 1] == 0x0A:
+            if let raw = CIVCodec.decodeLevel0To255(Data(frame.payload.dropFirst(2).prefix(2))) {
+                let pct = Int((Double(raw) / 255.0 * 100.0).rounded())
+                if state.rfPowerRaw != raw || state.rfPowerPercent != pct {
+                    state.rfPowerRaw = raw
+                    state.rfPowerPercent = pct
+                    changed = true
+                }
+            }
+        case 0x15 where frame.payload.count >= 4:
+            let sub = frame.payload[idx + 1]
+            if let raw = CIVCodec.decodeLevel0To255(Data(frame.payload.dropFirst(2).prefix(2))) {
+                let value = Int(raw)
+                if sub == 0x02 && state.sMeterRaw != value {
+                    state.sMeterRaw = value
+                    changed = true
+                } else if sub == 0x11 && (state.outputPowerRaw != value || !state.hasTxMeters) {
+                    state.outputPowerRaw = value
+                    state.hasTxMeters = true
+                    changed = true
+                } else if sub == 0x12 && (state.swrRaw != value || !state.hasTxMeters) {
+                    state.swrRaw = value
+                    state.hasTxMeters = true
+                    changed = true
+                }
+            }
+        default:
+            break
+        }
+
+        if state.unsupportedModeCode != nil && state.unsupportedModeCode != prevUnsupported {
+            if ownsVoicePTT {
+                state.isPTTArmed = false
+                Task { [weak self] in
+                    await self?.autoDisarmAndStopPTT(reason: "Mode changed to unsupported voice mode")
+                }
+            } else if state.isPTTArmed {
+                state.isPTTArmed = false
+                changed = true
+            }
+        } else if state.dataMode != prevDataMode {
+            if ownsVoicePTT {
+                state.isPTTArmed = false
+                Task { [weak self] in
+                    await self?.autoDisarmAndStopPTT(reason: "DATA mode changed while transmitting")
+                }
+            } else {
+                disarmIfVoicePathInvalid()
+            }
+        }
+
+        if changed && state.phase.hasOpenSession {
+            publishState()
+        }
+    }
+
+    private func startSessionLoops() {
+        tokenRenewalTask?.cancel()
+        tokenRenewalTask = Task { [weak self] in
+            guard let self else { return }
+            let interval = self.timing.tokenRenewalInterval
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { break }
+                await self.sendTokenRenewalTick()
+            }
+        }
+
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self] in
+            guard let self else { return }
+            let checkStep = max(
+                Duration.milliseconds(5),
+                min(self.timing.civWatchdogInterval, self.timing.audioWatchdogInterval) / 2
+            )
+            while !Task.isCancelled {
+                try? await Task.sleep(for: checkStep)
+                if Task.isCancelled { break }
+                await self.runWatchdogsTick()
+            }
+        }
+
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                let interval = await self.currentPollInterval()
+                guard let interval else { break }
+                try? await Task.sleep(for: max(.milliseconds(5), interval))
+                if Task.isCancelled { break }
+                await self.runPollTick()
+            }
+        }
+    }
+
+    private func sendTokenRenewalTick() async {
+        guard state.phase.hasOpenSession, let control = controlStream else { return }
+        let pkt = RSBA1Packet.tokenRequest(
+            senderID: await control.localSID,
+            receiverID: await control.remoteSID,
+            magic: RSBA1Constants.tokenRenewMagic,
+            innerSeq: nextControlInnerSeq(),
+            tokRequest: tokRequest,
+            token: token
+        )
+        try? await control.sendTracked(pkt)
+    }
+
+    private func runWatchdogsTick() async {
+        guard state.phase.hasOpenSession else { return }
+        let now = ContinuousClock.now
+
+        if lastCIVReceivedAt.duration(to: now) >= timing.civWatchdogInterval {
+            lastCIVReceivedAt = now
+            eventContinuation.yield(.log("CI-V watchdog: requesting data start"))
+            if let civ = civStream {
+                let reopen = RSBA1Packet.civOpenClose(
+                    senderID: await civ.localSID,
+                    receiverID: await civ.remoteSID,
+                    sendSeq: nextCIVSeq(),
+                    isClose: false,
+                    openMagic: 0x04
+                )
+                try? await civ.sendTracked(reopen)
+            }
+        }
+
+        if lastAudioReceivedAt.duration(to: now) >= timing.audioWatchdogInterval {
+            lastAudioReceivedAt = now
+            eventContinuation.yield(.log("Audio watchdog: RX audio stalled"))
+        }
+    }
+
+    private func currentPollInterval() -> Duration? {
+        guard state.phase.hasOpenSession else { return nil }
+        return (state.phase == .transmitting || state.phase == .tuning)
+            ? timing.txMeterPollInterval
+            : timing.statusPollInterval
+    }
+
+    private func runPollTick() async {
+        guard state.phase.hasOpenSession, let engine = civEngine else { return }
+        guard !(await engine.hasPendingTransaction) else { return }
+
+        let commands: [[UInt8]] = (state.phase == .transmitting || state.phase == .tuning)
+            ? [[0x15, 0x11], [0x15, 0x12], [0x1C, 0x00]]
+            : [[0x15, 0x02], [0x03]]
+
+        for cmd in commands {
+            if !state.phase.hasOpenSession { break }
+            try? await sendCIVFireAndForget(cmd)
+        }
+    }
+
+    // MARK: - Initial Queries, Modulation & Tune Journaling
+
+    private func queryInitialState() async throws {
+        _ = try await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
+        _ = try await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
+        _ = try await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
+        _ = try await executeCIV([0x1C, 0x00]) { Self.isSubcommandReply($0, command: 0x1C, sub: 0x00) }
+        _ = try await executeCIV([0x14, 0x0A]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x0A) }
+    }
+
+    private func configureModulationPathsOnConnect(config: RadioConnectionConfig) async throws {
+        for path in ModulationPath.allCases {
+            let enabled = (path == .data) ? state.managesDataMod : state.managesVoiceMod
+            try await syncModulationPath(path, enabled: enabled, config: config)
+        }
+        refreshModRestorePending(config: config)
+    }
+
+    private func refreshModRestorePending(config: RadioConnectionConfig) {
+        let map = (try? restoreStore.load()) ?? [:]
+        state.modRestorePending = ModulationPath.allCases.contains { path in
+            map[Self.modJournalKey(path, config: config)] != nil
+        }
+    }
+
+    private func syncModulationPath(
+        _ path: ModulationPath,
+        enabled: Bool,
+        config: RadioConnectionConfig
+    ) async throws {
+        let menuItem = path.menuItem(for: config.profile)
+        let hi = UInt8((menuItem >> 8) & 0xFF)
+        let lo = UInt8(menuItem & 0xFF)
+        let key = Self.modJournalKey(path, config: config)
+        let pending = try? restoreStore.originalUInt8(for: key)
+
+        let readReply = try await executeCIV([0x1A, 0x05, hi, lo]) { frame in
+            Self.isMenuReply(frame, hi: hi, lo: lo)
+        }
+        let current = Self.decodeMenuValue(readReply)
+        updateModSource(path, value: current)
+
+        if enabled {
+            if current != config.profile.lanModValue {
+                if let toSave = pending ?? current {
+                    try restoreStore.record(toSave, for: key)
+                }
+                let lanBCD = CIVCodec.bcdByte(Int(config.profile.lanModValue))
+                _ = try await executeCIV([0x1A, 0x05, hi, lo, lanBCD]) { frame in
+                    frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
+                }
+                let confirmReply = try await executeCIV([0x1A, 0x05, hi, lo]) { frame in
+                    Self.isMenuReply(frame, hi: hi, lo: lo)
+                }
+                updateModSource(path, value: Self.decodeMenuValue(confirmReply))
+            }
+        } else if let original = pending {
+            let origBCD = CIVCodec.bcdByte(Int(original))
+            _ = try await executeCIV([0x1A, 0x05, hi, lo, origBCD]) { frame in
+                frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
+            }
+            let confirmReply = try await executeCIV([0x1A, 0x05, hi, lo]) { frame in
+                Self.isMenuReply(frame, hi: hi, lo: lo)
+            }
+            updateModSource(path, value: Self.decodeMenuValue(confirmReply))
+            try? restoreStore.record(nil, for: key)
+        }
+    }
+
+    private func restoreModulationPathsOnDisconnect(config: RadioConnectionConfig) async {
+        for path in ModulationPath.allCases {
+            let key = Self.modJournalKey(path, config: config)
+            guard let original = try? restoreStore.originalUInt8(for: key) else { continue }
+            let menuItem = path.menuItem(for: config.profile)
+            let hi = UInt8((menuItem >> 8) & 0xFF)
+            let lo = UInt8(menuItem & 0xFF)
+            let origBCD = CIVCodec.bcdByte(Int(original))
+            if (try? await executeCIV([0x1A, 0x05, hi, lo, origBCD]) { frame in
+                frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
+            }) != nil {
+                try? restoreStore.record(nil, for: key)
+            }
+        }
+    }
+
+    private func executeToneTune(config: RadioConnectionConfig, lowPower: Bool) async throws {
+        let requiredPath: ModulationPath = lowPower ? .voice : (state.dataMode ? .data : .voice)
+        let managesRequired = (requiredPath == .data) ? state.managesDataMod : state.managesVoiceMod
+        let currentSource = (requiredPath == .data) ? state.dataModSource : state.voiceModSource
+        guard managesRequired, currentSource == config.profile.lanModValue else {
+            throw RadioClientError.transmitLocked("Tone tuning requires \(requiredPath.label) set to LAN")
+        }
+
+        let origMode = state.unsupportedModeCode ?? state.mode.civCode
+        let origData: UInt8 = state.dataMode ? 1 : 0
+        let origFilter = UInt8(clamping: max(1, state.filter))
+        let origPower = state.rfPowerRaw
+
+        if lowPower {
+            let keys = Self.tuneJournalKeys(config: config)
+            try restoreStore.update([
+                keys.mode: Int(origMode),
+                keys.data: Int(origData),
+                keys.filter: Int(origFilter),
+                keys.power: Int(origPower)
+            ])
+            let lowPowerPayload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(38)
+            _ = try await executeCIV(lowPowerPayload) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
+            }
+            _ = try await executeCIV([0x06, RadioMode.am.civCode, origFilter]) { frame in
+                frame.isAck || frame.command == 0x01 || frame.command == 0x04
+            }
+            if origData != 0 {
+                _ = try await executeCIV([0x1A, 0x06, 0x00, 0x00]) { frame in
+                    frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+                }
+            }
+        }
+
+        _ = try await executeCIV([0x1C, 0x00, 0x01]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x01)
+        }
+        ownsToneTune = true
+        state.isTransmitting = true
+        publishState()
+
+        do {
+            let toneFrame = Self.make1kHzSineFrame1920(amplitude: 4096)
+            try await sendTxPCM48kMono16(toneFrame)
+            _ = try await executeCIV([0x1C, 0x01, 0x02]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
+            }
+
+            let deadline = ContinuousClock.now.advanced(by: timing.toneTuneDuration)
+            while !tuneCancelled && ContinuousClock.now < deadline {
+                try await sendTxPCM48kMono16(toneFrame)
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                if remaining <= .zero { break }
+                try await sleepTune(for: min(.milliseconds(20), remaining))
+            }
+        } catch {
+            await cleanupToneTune(
+                config: config,
+                lowPower: lowPower,
+                origMode: origMode,
+                origData: origData,
+                origFilter: origFilter,
+                origPower: origPower
+            )
+            throw error
+        }
+
+        await cleanupToneTune(
+            config: config,
+            lowPower: lowPower,
+            origMode: origMode,
+            origData: origData,
+            origFilter: origFilter,
+            origPower: origPower
+        )
+    }
+
+    private func cleanupToneTune(
+        config: RadioConnectionConfig,
+        lowPower: Bool,
+        origMode: UInt8,
+        origData: UInt8,
+        origFilter: UInt8,
+        origPower: UInt8
+    ) async {
+        ownsToneTune = false
+        txPCMBuffer.removeAll(keepingCapacity: true)
+
+        _ = try? await executeCIV([0x1C, 0x00, 0x00]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+        }
+        state.isTransmitting = false
+
+        if tuneCancelled {
+            _ = try? await executeCIV([0x1C, 0x01, 0x01]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
+            }
+        }
+
+        if lowPower {
+            await restoreTuneSettings(
+                config: config,
+                mode: origMode,
+                dataMode: origData,
+                filter: origFilter,
+                power: origPower
+            )
+        }
+    }
+
+    private func restorePendingTuneIfNeeded(config: RadioConnectionConfig) async throws {
+        let keys = Self.tuneJournalKeys(config: config)
+        let map = (try? restoreStore.load()) ?? [:]
+        let hasAny = map[keys.mode] != nil || map[keys.data] != nil || map[keys.filter] != nil || map[keys.power] != nil
+        guard hasAny else {
+            state.tuneRestorePending = false
+            return
+        }
+
+        state.tuneRestorePending = true
+        publishState()
+
+        let mode = map[keys.mode].map(UInt8.init)
+        let dataMode = map[keys.data].map(UInt8.init)
+        let filter = map[keys.filter].map(UInt8.init)
+        let power = map[keys.power].map(UInt8.init)
+
+        await restoreTuneSettings(config: config, mode: mode, dataMode: dataMode, filter: filter, power: power)
+        state.tuneRestorePending = false
+    }
+
+    private func restoreTuneSettings(
+        config: RadioConnectionConfig,
+        mode: UInt8?,
+        dataMode: UInt8?,
+        filter: UInt8?,
+        power: UInt8?
+    ) async {
+        if let power {
+            let payload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(power)
+            _ = try? await executeCIV(payload) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
+            }
+            state.rfPowerRaw = power
+            state.rfPowerPercent = Int((Double(power) / 255.0 * 100.0).rounded())
+        }
+        if let mode {
+            let flt = filter ?? UInt8(clamping: max(1, state.filter))
+            _ = try? await executeCIV([0x06, mode, flt]) { frame in
+                frame.isAck || frame.command == 0x01 || frame.command == 0x04
+            }
+            if let parsedMode = RadioMode(civCode: mode) {
+                state.mode = parsedMode
+                state.unsupportedModeCode = nil
+            } else {
+                state.unsupportedModeCode = mode
+            }
+            state.filter = Int(flt)
+        }
+        if let dataMode {
+            let flt = filter ?? UInt8(clamping: max(1, state.filter))
+            let dataCmd: [UInt8] = dataMode != 0 ? [0x1A, 0x06, 0x01, flt] : [0x1A, 0x06, 0x00, 0x00]
+            _ = try? await executeCIV(dataCmd) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+            }
+            state.dataMode = dataMode != 0
+        }
+
+        let keys = Self.tuneJournalKeys(config: config)
+        try? restoreStore.update([:], removing: [keys.mode, keys.data, keys.filter, keys.power])
+    }
+
+    // MARK: - CI-V Execution & Helpers
+
+    private func executeCIV(
+        _ command: [UInt8],
+        matchReply: @escaping @Sendable (CIVFrame) -> Bool
+    ) async throws -> CIVFrame {
+        guard let engine = civEngine, let civ = civStream else {
+            throw RadioClientError.disconnected("CI-V stream is not connected")
+        }
+        let address = state.civAddress
+        return try await engine.execute(
+            command: command,
+            radioAddress: address,
+            send: { [weak self] encodedCIV in
+                guard let self else { throw RadioClientError.cancelled }
+                try await self.sendEncodedCIV(encodedCIV, on: civ)
+            },
+            matchReply: matchReply
+        )
+    }
+
+    private func sendCIVFireAndForget(_ command: [UInt8]) async throws {
+        guard let engine = civEngine, let civ = civStream else {
+            throw RadioClientError.disconnected("CI-V stream is not connected")
+        }
+        let address = state.civAddress
+        try await engine.sendFireAndForget(command: command, radioAddress: address) { [weak self] encodedCIV in
+            guard let self else { throw RadioClientError.cancelled }
+            try await self.sendEncodedCIV(encodedCIV, on: civ)
+        }
+    }
+
+    private func sendEncodedCIV(_ payload: Data, on civ: UDPStreamActor) async throws {
+        let packet = RSBA1Packet.civData(
+            senderID: await civ.localSID,
+            receiverID: await civ.remoteSID,
+            sendSeq: nextCIVSeq(),
+            payload: payload
+        )
+        try await civ.sendTracked(packet)
+    }
+
+    private func handleMaxTransmitReached() async {
+        pttTimeoutTask = nil
+        guard ownsVoicePTT else { return }
+        await autoDisarmAndStopPTT(reason: "Maximum transmit time reached")
+    }
+
+    private func autoDisarmAndStopPTT(reason: String) async {
+        state.isPTTArmed = false
+        guard ownsVoicePTT || state.isTransmitting else {
+            publishState()
+            return
+        }
+        await stopPTT(reason: reason, forceRadioUnkey: false)
+        eventContinuation.yield(.pttAutoStopped(reason))
+    }
+
+    private func sleepTune(for duration: Duration) async throws {
+        let sleepTask = Task<Void, Never> {
+            try? await Task.sleep(for: duration)
+        }
+        tuneSleepTask = sleepTask
+        await sleepTask.value
+    }
+
+    private func requireReadyForControl() throws -> RadioConnectionConfig {
+        guard let config = activeConfig, state.phase.hasOpenSession else {
+            throw RadioClientError.disconnected("Radio is not connected")
+        }
+        guard state.phase == .ready && !ownsVoicePTT && !state.isTuning else {
+            throw RadioClientError.transmitLocked("Control unavailable while transmitting or tuning")
+        }
+        return config
+    }
+
+    private func requireVoiceTransmitPrerequisites() throws -> RadioConnectionConfig {
+        guard let config = activeConfig, state.phase.hasOpenSession else {
+            throw RadioClientError.disconnected("Radio is not connected")
+        }
+        guard state.phase == .ready else {
+            throw RadioClientError.transmitLocked("Radio is not ready for voice transmit")
+        }
+        guard !state.isTransmitting else {
+            throw RadioClientError.transmitLocked("Transmitter is already keyed")
+        }
+        guard !state.isTuning else {
+            throw RadioClientError.transmitLocked("Cannot transmit while tuning")
+        }
+        guard !state.transmitUncertain else {
+            throw RadioClientError.transmitLocked("Transmitter release is unconfirmed")
+        }
+        guard !state.tuneRestorePending else {
+            throw RadioClientError.transmitLocked("Tune settings restore is pending")
+        }
+        guard state.unsupportedModeCode == nil else {
+            throw RadioClientError.transmitLocked("Unsupported voice operating mode")
+        }
+        return config
+    }
+
+    private func verifyActiveVoicePath(config: RadioConnectionConfig) throws {
+        let activePath: ModulationPath = state.dataMode ? .data : .voice
+        let manages = (activePath == .data) ? state.managesDataMod : state.managesVoiceMod
+        let source = (activePath == .data) ? state.dataModSource : state.voiceModSource
+        guard manages else {
+            throw RadioClientError.transmitLocked("\(activePath.label) management is disabled")
+        }
+        guard source == config.profile.lanModValue else {
+            throw RadioClientError.transmitLocked("\(activePath.label) source is not set to LAN")
+        }
+    }
+
+    private func disarmIfVoicePathInvalid() {
+        guard state.isPTTArmed else { return }
+        if state.unsupportedModeCode != nil {
+            state.isPTTArmed = false
+            return
+        }
+        guard let config = activeConfig else {
+            state.isPTTArmed = false
+            return
+        }
+        if (try? verifyActiveVoicePath(config: config)) == nil {
+            state.isPTTArmed = false
+        }
+    }
+
+    private func updateModSource(_ path: ModulationPath, value: UInt8?) {
+        switch path {
+        case .data: state.dataModSource = value
+        case .voice: state.voiceModSource = value
+        }
+    }
+
+    private func cleanupAfterConnectFailure(_ error: Error) async {
+        cancelSessionTasks()
+        failHandshakeWaiter(with: (error as? RadioClientError) ?? .protocolError(error.localizedDescription))
+        await civEngine?.cancelAll()
+        civEngine = nil
+
+        audioEventTask?.cancel()
+        audioEventTask = nil
+        civEventTask?.cancel()
+        civEventTask = nil
+        controlEventTask?.cancel()
+        controlEventTask = nil
+
+        if let audio = audioStream {
+            await audio.stop(sendDisconnect: false)
+            audioStream = nil
+        }
+        if let civ = civStream {
+            await civ.stop(sendDisconnect: false)
+            civStream = nil
+        }
+        if let control = controlStream {
+            await control.stop(sendDisconnect: false)
+            controlStream = nil
+        }
+
+        activeConfig = nil
+        encodedUsername = Data()
+        handshakeStage = .idle
+        state.isPTTArmed = false
+        state.isTransmitting = false
+        state.isTuning = false
+        state.phase = .failed
+        state.statusMessage = error.localizedDescription
+        publishState()
+    }
+
+    private func cancelSessionTasks() {
+        tokenRenewalTask?.cancel()
+        tokenRenewalTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+        pttTimeoutTask?.cancel()
+        pttTimeoutTask = nil
+    }
+
+    private func nextControlInnerSeq() -> UInt16 {
+        defer { controlInnerSeq &+= 1 }
+        return controlInnerSeq
+    }
+
+    private func nextCIVSeq() -> UInt16 {
+        defer { civSendSeq &+= 1 }
+        return civSendSeq
+    }
+
+    private func publishState() {
+        eventContinuation.yield(.stateChanged(state))
+    }
+
+    private static func modJournalKey(_ path: ModulationPath, config: RadioConnectionConfig) -> String {
+        "\(config.profile.name)@\(config.host):\(path.journalSuffix)"
+    }
+
+    private static func tuneJournalKeys(
+        config: RadioConnectionConfig
+    ) -> (mode: String, data: String, filter: String, power: String) {
+        let prefix = "\(config.profile.name)@\(config.host):"
+        return (
+            mode: prefix + "TUNE_MODE",
+            data: prefix + "TUNE_DATA",
+            filter: prefix + "TUNE_FILTER",
+            power: prefix + "TUNE_POWER"
+        )
+    }
+
+    private static func isSubcommandReply(
+        _ frame: CIVFrame,
+        command: UInt8,
+        sub: UInt8,
+        expectedValue: UInt8? = nil
+    ) -> Bool {
+        let idx = frame.payload.startIndex
+        guard frame.command == command, frame.payload.count >= 3, frame.payload[idx + 1] == sub else {
+            return false
+        }
+        if let expectedValue {
+            return frame.payload[idx + 2] == expectedValue
+        }
+        return true
+    }
+
+    private static func isMenuReply(_ frame: CIVFrame, hi: UInt8, lo: UInt8) -> Bool {
+        let idx = frame.payload.startIndex
+        return frame.command == 0x1A
+            && frame.payload.count >= 5
+            && frame.payload[idx + 1] == 0x05
+            && frame.payload[idx + 2] == hi
+            && frame.payload[idx + 3] == lo
+    }
+
+    private static func decodeMenuValue(_ frame: CIVFrame) -> UInt8? {
+        guard frame.payload.count >= 5 else { return nil }
+        return CIVCodec.decodeBCDByte(frame.payload[frame.payload.startIndex + 4]).map(UInt8.init)
+    }
+
+    private static func make1kHzSineFrame1920(amplitude: Int16) -> Data {
+        var data = Data(count: RSBA1Constants.txPCMFrameBytes)
+        let sampleCount = RSBA1Constants.txPCMFrameBytes / 2
+        for i in 0..<sampleCount {
+            let angle = 2.0 * Double.pi * 1000.0 * Double(i) / 48_000.0
+            let sample = Int16((sin(angle) * Double(amplitude)).rounded())
+            data.writeU16LE(UInt16(bitPattern: sample), at: i * 2)
+        }
+        return data
+    }
 }
