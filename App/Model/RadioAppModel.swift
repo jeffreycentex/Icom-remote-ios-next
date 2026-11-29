@@ -306,12 +306,15 @@ final class RadioAppModel {
         sceneActive = nowActive
         if !nowActive {
             await disarmAndStopTx(reason: "App inactive")
-            if state.phase.hasOpenSession {
+            if phase == .background,
+               state.phase.hasOpenSession,
+               !audio.isRunning || !audio.isPlaybackOnly {
                 await audio.start(foregroundActive: false)
             }
         } else {
             endBackgroundTask()
-            if state.phase.hasOpenSession {
+            if state.phase.hasOpenSession,
+               !audio.isRunning || (audio.isPlaybackOnly && !audio.isAirPlayOutput) {
                 await audio.start(foregroundActive: true)
             }
         }
@@ -438,8 +441,8 @@ final class RadioAppModel {
                 endBackgroundTask()
                 await audio.start(foregroundActive: sceneActive)
             }
-        case .routeChanged(let reason, _, _):
-            appendLog("Audio route changed: \(reason)", isError: false)
+        case .routeChanged(let reason, let routeDescription, _, _):
+            appendLog("Audio route changed: \(routeDescription) (\(reason))", isError: false)
             await disarmAndStopTx(reason: "Audio route changed")
             if state.phase.hasOpenSession {
                 await audio.start(foregroundActive: sceneActive)

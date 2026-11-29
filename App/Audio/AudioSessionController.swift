@@ -11,7 +11,7 @@ enum AudioSessionEvent: Equatable, Sendable {
     case activated(playbackOnly: Bool, isAirPlay: Bool, microphoneAvailable: Bool)
     case interrupted(reason: String)
     case resumptionRecommended(shouldResume: Bool)
-    case routeChanged(reason: String, isAirPlay: Bool, microphoneAvailable: Bool)
+    case routeChanged(reason: String, routeDescription: String, isAirPlay: Bool, microphoneAvailable: Bool)
     case configurationChanged
     case mediaServicesReset
     case error(String)
@@ -44,6 +44,8 @@ final class AudioSessionController {
     @ObservationIgnored private let worker: AudioWorker
     @ObservationIgnored private let eventContinuation: AsyncStream<AudioSessionEvent>.Continuation
     @ObservationIgnored nonisolated private let observerBag = ObserverTokenBag()
+    @ObservationIgnored private var routeFilter = AudioRouteChangeFilter()
+    @ObservationIgnored private var configurationDepth: Int = 0
 
     init() {
         var frameCont: AsyncStream<(generation: UUID, data: Data)>.Continuation!
@@ -56,7 +58,16 @@ final class AudioSessionController {
         self.events = AsyncStream(bufferingPolicy: .bufferingNewest(32)) { eventCont = $0 }
         self.eventContinuation = eventCont
 
-        self.worker = AudioWorker(frameContinuation: frameCont, levelContinuation: levelCont)
+        let cont = eventCont!
+        self.worker = AudioWorker(
+            frameContinuation: frameCont,
+            levelContinuation: levelCont,
+            onActiveEngineConfigurationChanged: {
+                Task { @MainActor in
+                    cont.yield(.configurationChanged)
+                }
+            }
+        )
         installNotifications()
     }
 
@@ -68,58 +79,62 @@ final class AudioSessionController {
         let isForegroundActive = foregroundActive ?? (UIApplication.shared.applicationState == .active)
         let session = AVAudioSession.sharedInstance()
 
+        configurationDepth += 1
+        defer { configurationDepth -= 1 }
+
         do {
-            // Configure playback-only first so we can inspect current AirPlay routing safely.
             let initialRouteAirPlay = Self.routeIsAirPlay(session.currentRoute)
             let playbackOnly = !isForegroundActive || initialRouteAirPlay
 
-            if playbackOnly {
-                try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
-            } else {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .allowAirPlay]
-                )
-            }
-
+            try Self.applyCategoryIfNeeded(session: session, playbackOnly: playbackOnly)
             try? session.setPreferredSampleRate(48_000)
             try? session.setPreferredIOBufferDuration(0.02)
             _ = try await session.activate(options: [])
 
-            // Re-evaluate after activation in case route settled on AirPlay.
-            let routeSnapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: playbackOnly)
+            // Re-evaluate after activation in case the route settled on AirPlay.
+            var routeSnapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: playbackOnly)
             if routeSnapshot.isAirPlay && !playbackOnly {
-                try session.setCategory(.playback, mode: .default, options: [.allowAirPlay])
+                try Self.applyCategoryIfNeeded(session: session, playbackOnly: true)
+                routeSnapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: true)
             }
 
             try worker.startEngine(playbackOnly: routeSnapshot.playbackOnly)
+
+            // Re-snapshot once the engine (and any input tap) is live so port UIDs reflect the settled route.
+            let finalSnapshot = Self.inspectRoute(session: session, requestedPlaybackOnly: routeSnapshot.playbackOnly)
+            routeFilter.recordActiveRoute(finalSnapshot.signature)
+
             isRunning = true
-            isAirPlayOutput = routeSnapshot.isAirPlay
-            microphoneAvailable = routeSnapshot.microphoneAvailable
-            isPlaybackOnly = routeSnapshot.playbackOnly
-            currentRouteDescription = routeSnapshot.description
+            isAirPlayOutput = finalSnapshot.isAirPlay
+            microphoneAvailable = finalSnapshot.microphoneAvailable
+            isPlaybackOnly = finalSnapshot.playbackOnly
+            currentRouteDescription = finalSnapshot.description
 
             eventContinuation.yield(
                 .activated(
-                    playbackOnly: routeSnapshot.playbackOnly,
-                    isAirPlay: routeSnapshot.isAirPlay,
-                    microphoneAvailable: routeSnapshot.microphoneAvailable
+                    playbackOnly: finalSnapshot.playbackOnly,
+                    isAirPlay: finalSnapshot.isAirPlay,
+                    microphoneAvailable: finalSnapshot.microphoneAvailable
                 )
             )
         } catch {
             isRunning = false
             microphoneAvailable = false
+            routeFilter.reset()
             eventContinuation.yield(.error("Audio start failed: \(error.localizedDescription)"))
         }
     }
 
     func stop() async {
+        configurationDepth += 1
+        defer { configurationDepth -= 1 }
+
         worker.stopCapture()
         worker.stopEngine()
         isRunning = false
         microphoneAvailable = false
         isPlaybackOnly = true
+        routeFilter.reset()
         let session = AVAudioSession.sharedInstance()
         _ = try? await session.deactivate(options: [.notifyOthersOnDeactivation])
     }
@@ -140,6 +155,21 @@ final class AudioSessionController {
         worker.discardReceiveBuffer()
     }
 
+    private static func applyCategoryIfNeeded(session: AVAudioSession, playbackOnly: Bool) throws {
+        let targetCategory: AVAudioSession.Category = playbackOnly ? .playback : .playAndRecord
+        let targetOptions: AVAudioSession.CategoryOptions = playbackOnly
+            ? [.allowAirPlay]
+            : [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .allowAirPlay]
+
+        guard session.category != targetCategory
+            || session.mode != .default
+            || session.categoryOptions != targetOptions
+        else {
+            return
+        }
+        try session.setCategory(targetCategory, mode: .default, options: targetOptions)
+    }
+
     private func installNotifications() {
         let center = NotificationCenter.default
 
@@ -156,6 +186,7 @@ final class AudioSessionController {
                     guard let self else { return }
                     self.worker.stopCapture()
                     self.isRunning = false
+                    self.routeFilter.reset()
                     self.eventContinuation.yield(.interrupted(reason: reason))
                 }
             }
@@ -183,7 +214,7 @@ final class AudioSessionController {
                 queue: .main
             ) { [weak self] notification in
                 let rawReason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
-                let reasonText = Self.describeRouteChangeReason(AVAudioSession.RouteChangeReason(rawValue: rawReason))
+                let kind = Self.mapRouteChangeKind(AVAudioSession.RouteChangeReason(rawValue: rawReason))
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let session = AVAudioSession.sharedInstance()
@@ -191,25 +222,23 @@ final class AudioSessionController {
                     self.isAirPlayOutput = snapshot.isAirPlay
                     self.microphoneAvailable = snapshot.microphoneAvailable
                     self.currentRouteDescription = snapshot.description
+
+                    let shouldNotify = self.routeFilter.shouldNotifyRouteChange(
+                        kind: kind,
+                        newSignature: snapshot.signature,
+                        isRunning: self.isRunning,
+                        isConfiguring: self.configurationDepth > 0
+                    )
+                    guard shouldNotify else { return }
+
                     self.eventContinuation.yield(
                         .routeChanged(
-                            reason: reasonText,
+                            reason: kind.displayReason,
+                            routeDescription: snapshot.description,
                             isAirPlay: snapshot.isAirPlay,
                             microphoneAvailable: snapshot.microphoneAvailable
                         )
                     )
-                }
-            }
-        )
-
-        observerBag.add(
-            center.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.eventContinuation.yield(.configurationChanged)
                 }
             }
         )
@@ -225,6 +254,7 @@ final class AudioSessionController {
                     self.worker.stopCapture()
                     self.worker.stopEngine()
                     self.isRunning = false
+                    self.routeFilter.reset()
                     self.eventContinuation.yield(.mediaServicesReset)
                 }
             }
@@ -232,6 +262,7 @@ final class AudioSessionController {
     }
 
     private struct RouteSnapshot {
+        let signature: AudioRouteSignature
         let isAirPlay: Bool
         let playbackOnly: Bool
         let microphoneAvailable: Bool
@@ -248,7 +279,13 @@ final class AudioSessionController {
         let playbackOnly = requestedPlaybackOnly || isAirPlay
         let micAvailable = !playbackOnly && (session.isInputAvailable || !route.inputs.isEmpty)
         let outputName = route.outputs.first?.portName ?? "Default"
+        let signature = AudioRouteSignature(
+            inputPortUIDs: route.inputs.map(\.uid),
+            outputPortUIDs: route.outputs.map(\.uid),
+            outputPortTypes: route.outputs.map(\.portType.rawValue)
+        )
         return RouteSnapshot(
+            signature: signature,
             isAirPlay: isAirPlay,
             playbackOnly: playbackOnly,
             microphoneAvailable: micAvailable,
@@ -273,16 +310,18 @@ final class AudioSessionController {
         return "Audio session deactivated"
     }
 
-    private nonisolated static func describeRouteChangeReason(_ reason: AVAudioSession.RouteChangeReason?) -> String {
+    private nonisolated static func mapRouteChangeKind(
+        _ reason: AVAudioSession.RouteChangeReason?
+    ) -> AudioRouteChangeKind {
         switch reason {
-        case .newDeviceAvailable: "New audio device connected"
-        case .oldDeviceUnavailable: "Audio device disconnected"
-        case .categoryChange: "Audio category changed"
-        case .override: "Audio route overridden"
-        case .wakeFromSleep: "Woke from sleep"
-        case .noSuitableRouteForCategory: "No suitable audio route"
-        case .routeConfigurationChange: "Route configuration changed"
-        default: "Route changed"
+        case .newDeviceAvailable: .newDeviceAvailable
+        case .oldDeviceUnavailable: .oldDeviceUnavailable
+        case .categoryChange: .categoryChange
+        case .override: .override
+        case .wakeFromSleep: .wakeFromSleep
+        case .noSuitableRouteForCategory: .noSuitableRouteForCategory
+        case .routeConfigurationChange: .routeConfigurationChange
+        default: .unknown
         }
     }
 }
@@ -316,12 +355,14 @@ private final class AudioWorker: @unchecked Sendable {
 
     private let frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation
     private let levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
+    private let onActiveEngineConfigurationChanged: @Sendable () -> Void
 
     private let engineLock = NSLock()
     private let rxLock = NSLock()
     private let txLock = NSLock()
 
     private var engine: AVAudioEngine?
+    private var engineConfigObserver: NSObjectProtocol?
     private var rxConverter: AVAudioConverter?
     private var rxTargetFormat: AVAudioFormat?
 
@@ -332,7 +373,8 @@ private final class AudioWorker: @unchecked Sendable {
 
     init(
         frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation,
-        levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
+        levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation,
+        onActiveEngineConfigurationChanged: @escaping @Sendable () -> Void
     ) {
         self.format48kMono = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -342,6 +384,7 @@ private final class AudioWorker: @unchecked Sendable {
         )!
         self.frameContinuation = frameContinuation
         self.levelContinuation = levelContinuation
+        self.onActiveEngineConfigurationChanged = onActiveEngineConfigurationChanged
     }
 
     deinit {
@@ -441,16 +484,36 @@ private final class AudioWorker: @unchecked Sendable {
         newEngine.prepare()
         try newEngine.start()
 
+        // Subscribe to configuration changes only AFTER startup succeeds, scoped strictly to `newEngine`.
+        let callback = onActiveEngineConfigurationChanged
+        let token = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: newEngine,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self, let sender = notification.object as? AVAudioEngine else { return }
+            let isCurrent = self.engineLock.withLock { self.engine === sender }
+            if isCurrent {
+                callback()
+            }
+        }
+
         engineLock.withLock {
             engine = newEngine
+            engineConfigObserver = token
         }
     }
 
     func stopEngine() {
-        let existing = engineLock.withLock { () -> AVAudioEngine? in
+        let (existing, observer) = engineLock.withLock { () -> (AVAudioEngine?, NSObjectProtocol?) in
             let current = engine
+            let token = engineConfigObserver
             engine = nil
-            return current
+            engineConfigObserver = nil
+            return (current, token)
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
         if let existing {
             existing.inputNode.removeTap(onBus: 0)
