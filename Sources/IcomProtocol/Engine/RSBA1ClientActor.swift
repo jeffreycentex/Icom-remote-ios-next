@@ -81,6 +81,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private var ownsToneTune = false
     private var tuneCancelled = false
     private var isDisconnecting = false
+    private var idlePollCounter: UInt64 = 0
     private var txPCMBuffer = Data()
 
     private var lastCIVReceivedAt: ContinuousClock.Instant = .now
@@ -426,6 +427,36 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         state.dataMode = dataMode
         state.filter = filter
         disarmIfVoicePathInvalid()
+        publishState()
+    }
+
+    public func setPreamp(_ mode: PreampMode) async throws {
+        let config = try requireReadyForControl()
+        if mode == .preamp2 && !config.profile.supportsPreamp2(atFrequencyHz: state.frequencyHz) {
+            throw RadioClientError.invalidInput("\(config.profile.name) does not support P.AMP 2 on this band")
+        }
+        _ = try await executeCIV([0x16, 0x02, mode.rawValue]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x02)
+        }
+        state.preamp = mode
+        publishState()
+    }
+
+    public func setNoiseBlanker(_ enabled: Bool) async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x16, 0x22, enabled ? 0x01 : 0x00]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x22)
+        }
+        state.noiseBlankerEnabled = enabled
+        publishState()
+    }
+
+    public func setNoiseReduction(_ enabled: Bool) async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x16, 0x40, enabled ? 0x01 : 0x00]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x40)
+        }
+        state.noiseReductionEnabled = enabled
         publishState()
     }
 
@@ -1079,6 +1110,25 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                     changed = true
                 }
             }
+        case 0x16 where frame.payload.count >= 3:
+            let sub = frame.payload[idx + 1]
+            let raw = frame.payload[idx + 2]
+            if sub == 0x02, let preamp = PreampMode(rawValue: raw), state.preamp != preamp {
+                state.preamp = preamp
+                changed = true
+            } else if sub == 0x22 {
+                let nb = raw != 0
+                if state.noiseBlankerEnabled != nb {
+                    state.noiseBlankerEnabled = nb
+                    changed = true
+                }
+            } else if sub == 0x40 {
+                let nr = raw != 0
+                if state.noiseReductionEnabled != nr {
+                    state.noiseReductionEnabled = nr
+                    changed = true
+                }
+            }
         default:
             break
         }
@@ -1197,9 +1247,17 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         guard state.phase.hasOpenSession, let engine = civEngine else { return }
         guard !(await engine.hasPendingTransaction) else { return }
 
-        let commands: [[UInt8]] = (state.phase == .transmitting || state.phase == .tuning)
-            ? [[0x15, 0x11], [0x15, 0x12], [0x1C, 0x00]]
-            : [[0x15, 0x02], [0x03]]
+        let commands: [[UInt8]]
+        if state.phase == .transmitting || state.phase == .tuning {
+            commands = [[0x15, 0x11], [0x15, 0x12], [0x1C, 0x00]]
+        } else {
+            idlePollCounter &+= 1
+            if idlePollCounter.isMultiple(of: 4) {
+                commands = [[0x15, 0x02], [0x03], [0x16, 0x02], [0x16, 0x22], [0x16, 0x40]]
+            } else {
+                commands = [[0x15, 0x02], [0x03]]
+            }
+        }
 
         for cmd in commands {
             if !state.phase.hasOpenSession { break }
@@ -1210,11 +1268,15 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     // MARK: - Initial Queries, Modulation & Tune Journaling
 
     private func queryInitialState() async throws {
+        idlePollCounter = 0
         _ = try await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
         _ = try await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
         _ = try await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
         _ = try await executeCIV([0x1C, 0x00]) { Self.isSubcommandReply($0, command: 0x1C, sub: 0x00) }
         _ = try await executeCIV([0x14, 0x0A]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x0A) }
+        _ = try await executeCIV([0x16, 0x02]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x02) }
+        _ = try await executeCIV([0x16, 0x22]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x22) }
+        _ = try await executeCIV([0x16, 0x40]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x40) }
     }
 
     private func configureModulationPathsOnConnect(config: RadioConnectionConfig) async throws {

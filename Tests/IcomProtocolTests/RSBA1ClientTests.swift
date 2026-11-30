@@ -615,6 +615,55 @@ struct RSBA1ClientTests {
         #expect(await radio.voiceModValue == 0)
         #expect(await radio.dataModValue == 1)
     }
+
+    @Test("14. Reads and writes Preamp (16 02), Noise Blanker (16 22), and Noise Reduction (16 40), and guards IC-705 VHF P.AMP 2")
+    func frontEndPreampNoiseBlankerAndNoiseReduction() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "X-IC-705",
+            advertisedCIVAddress: 0xA4,
+            initialPreamp: PreampMode.preamp1.rawValue,
+            initialNoiseBlanker: true,
+            initialNoiseReduction: false
+        )
+        await radio.installHooks()
+
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic705))
+
+        let initial = await client.currentState()
+        #expect(initial.preamp == .preamp1)
+        #expect(initial.noiseBlankerEnabled == true)
+        #expect(initial.noiseReductionEnabled == false)
+
+        // HF (7.074 MHz) supports P.AMP 2 on IC-705
+        try await client.setPreamp(.preamp2)
+        #expect(await radio.preampRaw == 0x02)
+        #expect((await client.currentState()).preamp == .preamp2)
+
+        try await client.setNoiseBlanker(false)
+        #expect(await radio.noiseBlanker == false)
+        #expect((await client.currentState()).noiseBlankerEnabled == false)
+
+        try await client.setNoiseReduction(true)
+        #expect(await radio.noiseReduction == true)
+        #expect((await client.currentState()).noiseReductionEnabled == true)
+
+        // Move to 2m (144.200 MHz): IC-705 only supports OFF / P.AMP 1 on VHF/UHF
+        try await client.setFrequencyHz(144_200_000)
+        try await client.setPreamp(.preamp1)
+        #expect((await client.currentState()).preamp == .preamp1)
+
+        await #expect(throws: RadioClientError.self) {
+            try await client.setPreamp(.preamp2)
+        }
+
+        await client.disconnect()
+    }
 }
 
 // MARK: - Simulated RS-BA1 Radio Harness
@@ -642,6 +691,9 @@ private actor SimulatedRSBA1Radio {
     var dataMode: Bool
     var filter: UInt8
     var rfPowerRaw: UInt8
+    var preampRaw: UInt8
+    var noiseBlanker: Bool
+    var noiseReduction: Bool
     var isTransmitting = false
     var tunerState: UInt8 = 0
     var dataModValue: UInt8
@@ -680,6 +732,9 @@ private actor SimulatedRSBA1Radio {
         initialDataMode: Bool = false,
         initialFilter: UInt8 = 1,
         initialPowerRaw: UInt8 = 128,
+        initialPreamp: UInt8 = 0,
+        initialNoiseBlanker: Bool = false,
+        initialNoiseReduction: Bool = false,
         initialDataMod: UInt8 = 0,
         initialVoiceMod: UInt8 = 0
     ) {
@@ -697,6 +752,9 @@ private actor SimulatedRSBA1Radio {
         self.dataMode = initialDataMode
         self.filter = initialFilter
         self.rfPowerRaw = initialPowerRaw
+        self.preampRaw = initialPreamp
+        self.noiseBlanker = initialNoiseBlanker
+        self.noiseReduction = initialNoiseReduction
         self.dataModValue = initialDataMod
         self.voiceModValue = initialVoiceMod
         self.socketQueue.enqueue([controlSocket, civSocket, audioSocket])
@@ -965,6 +1023,21 @@ private actor SimulatedRSBA1Radio {
             if let raw = CIVCodec.decodeLevel0To255(Data(cmd.dropFirst(2).prefix(2))) {
                 rfPowerRaw = raw
             }
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x02:
+            return [0x16, 0x02, preampRaw]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x02:
+            preampRaw = cmd[2]
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x22:
+            return [0x16, 0x22, noiseBlanker ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x22:
+            noiseBlanker = cmd[2] != 0
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x40:
+            return [0x16, 0x40, noiseReduction ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x40:
+            noiseReduction = cmd[2] != 0
             return [0xFB]
         case 0x1A where cmd.count == 4 && cmd[1] == 0x05:
             let item = (UInt16(cmd[2]) << 8) | UInt16(cmd[3])

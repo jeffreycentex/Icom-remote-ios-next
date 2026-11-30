@@ -213,6 +213,27 @@ final class RadioAppModel {
         catch { reportActionError(error) }
     }
 
+    func cyclePreamp() async {
+        let supportsP2 = savedConnection.profile.supportsPreamp2(atFrequencyHz: state.frequencyHz)
+        let target = state.preamp.next(supportsPreamp2: supportsP2)
+        await setPreamp(target)
+    }
+
+    func setPreamp(_ mode: PreampMode) async {
+        do { try await client.setPreamp(mode) }
+        catch { reportActionError(error) }
+    }
+
+    func toggleNoiseBlanker() async {
+        do { try await client.setNoiseBlanker(!state.noiseBlankerEnabled) }
+        catch { reportActionError(error) }
+    }
+
+    func toggleNoiseReduction() async {
+        do { try await client.setNoiseReduction(!state.noiseReductionEnabled) }
+        catch { reportActionError(error) }
+    }
+
     func setRFPowerPercent(_ percent: Int) async {
         do { try await client.setRFPowerPercent(percent) }
         catch { reportActionError(error) }

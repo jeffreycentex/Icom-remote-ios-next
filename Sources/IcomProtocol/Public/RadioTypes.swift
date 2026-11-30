@@ -32,6 +32,13 @@ public enum RadioProfile: String, Codable, CaseIterable, Sendable {
         self == .ic7300mk2
     }
 
+    public func supportsPreamp2(atFrequencyHz hz: UInt64) -> Bool {
+        switch self {
+        case .ic7300mk2: true
+        case .ic705: hz == 0 || hz < 74_800_000
+        }
+    }
+
     public var dataModMenuItem: UInt16 {
         switch self {
         case .ic7300mk2: 0x0085
@@ -183,6 +190,36 @@ public enum TuneKind: String, Codable, CaseIterable, Sendable {
     case auto
 }
 
+public enum PreampMode: UInt8, Codable, CaseIterable, Sendable {
+    case off = 0x00
+    case preamp1 = 0x01
+    case preamp2 = 0x02
+
+    public var label: String {
+        switch self {
+        case .off: "P.AMP OFF"
+        case .preamp1: "P.AMP 1"
+        case .preamp2: "P.AMP 2"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .off: "P.AMP"
+        case .preamp1: "P.AMP 1"
+        case .preamp2: "P.AMP 2"
+        }
+    }
+
+    public func next(supportsPreamp2: Bool = true) -> PreampMode {
+        switch self {
+        case .off: .preamp1
+        case .preamp1: supportsPreamp2 ? .preamp2 : .off
+        case .preamp2: .off
+        }
+    }
+}
+
 public enum SessionPhase: String, Codable, Equatable, Sendable {
     case disconnected
     case connecting
@@ -209,6 +246,9 @@ public struct RadioState: Equatable, Sendable {
     public var unsupportedModeCode: UInt8? = nil
     public var dataMode: Bool = false
     public var filter: Int = 1
+    public var preamp: PreampMode = .off
+    public var noiseBlankerEnabled: Bool = false
+    public var noiseReductionEnabled: Bool = false
     public var rfPowerRaw: UInt8 = 0
     public var rfPowerPercent: Int = 0
     public var sMeterRaw: Int = 0

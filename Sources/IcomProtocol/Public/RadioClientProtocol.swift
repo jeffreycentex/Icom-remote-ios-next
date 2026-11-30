@@ -12,6 +12,9 @@ public protocol RadioClientProtocol: Sendable {
 
     func setFrequencyHz(_ hz: UInt64) async throws
     func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async throws
+    func setPreamp(_ mode: PreampMode) async throws
+    func setNoiseBlanker(_ enabled: Bool) async throws
+    func setNoiseReduction(_ enabled: Bool) async throws
     func setRFPowerPercent(_ percent: Int) async throws
     func setModulationManagement(_ path: ModulationPath, enabled: Bool) async throws
 

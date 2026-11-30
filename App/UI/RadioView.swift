@@ -31,19 +31,21 @@ struct RadioView: View {
                                 VStack(spacing: 14) {
                                     statusCard
                                     frequencyAndModeCard
+                                    rfPowerCard
+                                }
+                                .padding(.vertical, 12)
+                            }
+                            .frame(maxWidth: .infinity)
+
+                            ScrollView {
+                                VStack(spacing: 14) {
                                     metersCard
+                                    transmitCard
                                     quickTuneAndLogCard
                                 }
                                 .padding(.vertical, 12)
                             }
-                            ScrollView {
-                                VStack(spacing: 14) {
-                                    rfPowerCard
-                                    transmitCard
-                                }
-                                .padding(.vertical, 12)
-                            }
-                            .frame(maxWidth: 340)
+                            .frame(maxWidth: .infinity)
                         }
                         .padding(.horizontal, 16)
                     } else {
@@ -52,8 +54,8 @@ struct RadioView: View {
                                 VStack(spacing: 12) {
                                     statusCard
                                     frequencyAndModeCard
-                                    rfPowerCard
                                     metersCard
+                                    rfPowerCard
                                     quickTuneAndLogCard
                                 }
                                 .padding(12)
@@ -261,6 +263,58 @@ struct RadioView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
                 }
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Text("Front End")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                let preampActive = model.state.preamp != .off
+                let supportsP2 = model.savedConnection.profile.supportsPreamp2(atFrequencyHz: model.state.frequencyHz)
+                Button(model.state.preamp.shortLabel) {
+                    Task { await model.cyclePreamp() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(preampActive ? .indigo : .secondary.opacity(0.25))
+                .foregroundStyle(preampActive ? .white : .primary)
+                .disabled(!enabled)
+                .accessibilityLabel("Preamp")
+                .accessibilityValue(model.state.preamp.label)
+                .contextMenu {
+                    Button("Off") { Task { await model.setPreamp(.off) } }
+                    Button("Preamp 1") { Task { await model.setPreamp(.preamp1) } }
+                    if supportsP2 {
+                        Button("Preamp 2") { Task { await model.setPreamp(.preamp2) } }
+                    }
+                }
+
+                Button("NB") {
+                    Task { await model.toggleNoiseBlanker() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(model.state.noiseBlankerEnabled ? .teal : .secondary.opacity(0.25))
+                .foregroundStyle(model.state.noiseBlankerEnabled ? .white : .primary)
+                .disabled(!enabled)
+                .accessibilityLabel("Noise Blanker")
+                .accessibilityValue(model.state.noiseBlankerEnabled ? "On" : "Off")
+
+                Button("NR") {
+                    Task { await model.toggleNoiseReduction() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(model.state.noiseReductionEnabled ? .cyan : .secondary.opacity(0.25))
+                .foregroundStyle(model.state.noiseReductionEnabled ? .white : .primary)
+                .disabled(!enabled)
+                .accessibilityLabel("Noise Reduction")
+                .accessibilityValue(model.state.noiseReductionEnabled ? "On" : "Off")
+
+                Spacer()
             }
         }
         .padding(12)
