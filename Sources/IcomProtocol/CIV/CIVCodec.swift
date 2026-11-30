@@ -197,4 +197,26 @@ public enum CIVCodec {
         guard value <= 255 else { return nil }
         return UInt8(value)
     }
+
+    /// Encodes a CTCSS tone frequency in tenths of Hz (e.g. `885` for `88.5 Hz`, `1273` for `127.3 Hz`)
+    /// into Icom's 3-byte BCD format (`00 <hundreds_tens> <ones_tenths>`) per `wfview` `encodeTone`.
+    public static func encodeCTCSSTenths(_ tenthsHz: UInt16) -> [UInt8] {
+        let clamped = Int(min(max(tenthsHz, 670), 2541))
+        let hundredsTens = clamped / 100
+        let onesTenths = clamped % 100
+        return [0x00, bcdByte(hundredsTens), bcdByte(onesTenths)]
+    }
+
+    public static func decodeCTCSSTenths(_ bcdBytes: Data) -> UInt16? {
+        guard bcdBytes.count >= 3 else { return nil }
+        let idx = bcdBytes.startIndex
+        guard let hundredsTens = decodeBCDByte(bcdBytes[idx + 1]),
+              let onesTenths = decodeBCDByte(bcdBytes[idx + 2])
+        else {
+            return nil
+        }
+        let total = hundredsTens * 100 + onesTenths
+        guard (600...2600).contains(total) else { return nil }
+        return UInt16(total)
+    }
 }

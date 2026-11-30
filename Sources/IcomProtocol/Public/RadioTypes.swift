@@ -32,6 +32,10 @@ public enum RadioProfile: String, Codable, CaseIterable, Sendable {
         self == .ic7300mk2
     }
 
+    public var supportsAttenuator: Bool {
+        self == .ic7300mk2
+    }
+
     public func supportsPreamp2(atFrequencyHz hz: UInt64) -> Bool {
         switch self {
         case .ic7300mk2: true
@@ -220,6 +224,104 @@ public enum PreampMode: UInt8, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum TuningStep: Int, Codable, CaseIterable, Sendable {
+    case hz100 = 100
+    case hz500 = 500
+    case khz1 = 1_000
+    case khz2_5 = 2_500
+    case khz5 = 5_000
+    case khz12_5 = 12_500
+    case khz25 = 25_000
+
+    public var label: String {
+        switch self {
+        case .hz100: "100 Hz"
+        case .hz500: "500 Hz"
+        case .khz1: "1 kHz"
+        case .khz2_5: "2.5 kHz"
+        case .khz5: "5 kHz"
+        case .khz12_5: "12.5 kHz"
+        case .khz25: "25 kHz"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .hz100: "100"
+        case .hz500: "500"
+        case .khz1: "1k"
+        case .khz2_5: "2.5k"
+        case .khz5: "5k"
+        case .khz12_5: "12.5k"
+        case .khz25: "25k"
+        }
+    }
+
+    public var next: TuningStep {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .khz1 }
+        return all[(idx + 1) % all.count]
+    }
+}
+
+public enum VFOSlot: UInt8, Codable, CaseIterable, Sendable {
+    case vfoA = 0x00
+    case vfoB = 0x01
+
+    public var label: String {
+        switch self {
+        case .vfoA: "VFO A"
+        case .vfoB: "VFO B"
+        }
+    }
+}
+
+public enum SplitDuplexMode: UInt8, Codable, CaseIterable, Sendable {
+    case off = 0x00
+    case split = 0x01
+    case dupMinus = 0x11
+    case dupPlus = 0x12
+
+    public var label: String {
+        switch self {
+        case .off: "Simplex"
+        case .split: "SPLIT"
+        case .dupMinus: "DUP−"
+        case .dupPlus: "DUP+"
+        }
+    }
+}
+
+public enum RepeaterToneMode: String, Codable, CaseIterable, Sendable {
+    case off
+    case tone
+    case tsql
+
+    public var label: String {
+        switch self {
+        case .off: "Off"
+        case .tone: "TONE"
+        case .tsql: "TSQL"
+        }
+    }
+}
+
+public enum CTCSSTone {
+    public static let standardTenthsHz: [UInt16] = [
+        670, 693, 719, 744, 770, 797, 825, 854, 885, 915,
+        948, 974, 1000, 1035, 1072, 1109, 1148, 1188, 1230, 1273,
+        1318, 1365, 1413, 1462, 1514, 1567, 1598, 1622, 1655, 1679,
+        1713, 1738, 1773, 1799, 1835, 1862, 1899, 1928, 1966, 1995,
+        2035, 2065, 2107, 2181, 2257, 2291, 2336, 2418, 2503, 2541
+    ]
+
+    public static func format(_ tenthsHz: UInt16, includeUnit: Bool = true) -> String {
+        let whole = tenthsHz / 10
+        let frac = tenthsHz % 10
+        return includeUnit ? "\(whole).\(frac) Hz" : "\(whole).\(frac)"
+    }
+}
+
 public enum SessionPhase: String, Codable, Equatable, Sendable {
     case disconnected
     case connecting
@@ -247,8 +349,22 @@ public struct RadioState: Equatable, Sendable {
     public var dataMode: Bool = false
     public var filter: Int = 1
     public var preamp: PreampMode = .off
+    public var attenuatorEnabled: Bool = false
     public var noiseBlankerEnabled: Bool = false
+    public var noiseBlankerLevelRaw: UInt8 = 128
+    public var noiseBlankerLevelPercent: Int = 50
     public var noiseReductionEnabled: Bool = false
+    public var noiseReductionLevelRaw: UInt8 = 128
+    public var noiseReductionLevelPercent: Int = 50
+    public var autoNotchEnabled: Bool = false
+    public var compressorEnabled: Bool = false
+    public var ovfDetected: Bool = false
+    public var rfGainRaw: UInt8 = 255
+    public var rfGainPercent: Int = 100
+    public var activeVFO: VFOSlot = .vfoA
+    public var splitDuplexMode: SplitDuplexMode = .off
+    public var repeaterToneMode: RepeaterToneMode = .off
+    public var repeaterToneTenthsHz: UInt16 = 885
     public var rfPowerRaw: UInt8 = 0
     public var rfPowerPercent: Int = 0
     public var sMeterRaw: Int = 0
@@ -277,6 +393,28 @@ public struct RadioState: Equatable, Sendable {
             return RadioMode.displayName(forCIVCode: code)
         }
         return mode.rawValue.uppercased()
+    }
+
+    public var vfoSummaryBadge: String {
+        switch splitDuplexMode {
+        case .split:
+            return "SPLIT"
+        case .dupMinus, .dupPlus:
+            if repeaterToneMode != .off {
+                return "\(splitDuplexMode.label) \(CTCSSTone.format(repeaterToneTenthsHz, includeUnit: false))"
+            }
+            return splitDuplexMode.label
+        case .off:
+            if mode == .fm && repeaterToneMode != .off {
+                let prefix = repeaterToneMode == .tsql ? "TSQ" : "T"
+                return "\(prefix) \(CTCSSTone.format(repeaterToneTenthsHz, includeUnit: false))"
+            }
+            return activeVFO.label
+        }
+    }
+
+    public var hasNonDefaultVFOSplitOrTone: Bool {
+        splitDuplexMode != .off || activeVFO != .vfoA || (mode == .fm && repeaterToneMode != .off)
     }
 }
 

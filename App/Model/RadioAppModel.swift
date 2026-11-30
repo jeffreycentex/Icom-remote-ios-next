@@ -10,23 +10,62 @@ struct QuickSet: Codable, Identifiable, Equatable, Sendable {
     let id: Int
     var label: String
     var frequencyKHz: String
+    var mode: RadioMode?
+    var dataMode: Bool
+    var filter: Int
+
+    init(
+        id: Int,
+        label: String,
+        frequencyKHz: String,
+        mode: RadioMode? = nil,
+        dataMode: Bool = false,
+        filter: Int = 1
+    ) {
+        self.id = id
+        self.label = label
+        self.frequencyKHz = frequencyKHz
+        self.mode = mode
+        self.dataMode = dataMode
+        self.filter = filter
+    }
+
+    var subtitleText: String {
+        guard let mode else { return frequencyKHz }
+        let suffix = dataMode ? "\(mode.rawValue.uppercased())-D" : mode.rawValue.uppercased()
+        return "\(frequencyKHz) · \(suffix)"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, frequencyKHz, mode, dataMode, filter
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(Int.self, forKey: .id)
+        self.label = try container.decode(String.self, forKey: .label)
+        self.frequencyKHz = try container.decode(String.self, forKey: .frequencyKHz)
+        self.mode = try container.decodeIfPresent(RadioMode.self, forKey: .mode)
+        self.dataMode = try container.decodeIfPresent(Bool.self, forKey: .dataMode) ?? false
+        self.filter = try container.decodeIfPresent(Int.self, forKey: .filter) ?? 1
+    }
 
     static let defaults: [QuickSet] = [
-        QuickSet(id: 0, label: "80m", frequencyKHz: "3900"),
-        QuickSet(id: 1, label: "60m", frequencyKHz: "5357"),
-        QuickSet(id: 2, label: "40m FT8", frequencyKHz: "7074"),
-        QuickSet(id: 3, label: "40m SSB", frequencyKHz: "7200"),
-        QuickSet(id: 4, label: "30m", frequencyKHz: "10136"),
-        QuickSet(id: 5, label: "20m FT8", frequencyKHz: "14074"),
-        QuickSet(id: 6, label: "20m SSB", frequencyKHz: "14200"),
-        QuickSet(id: 7, label: "17m", frequencyKHz: "18130"),
-        QuickSet(id: 8, label: "15m", frequencyKHz: "21300"),
-        QuickSet(id: 9, label: "12m", frequencyKHz: "24940"),
-        QuickSet(id: 10, label: "10m FT8", frequencyKHz: "28074"),
-        QuickSet(id: 11, label: "10m SSB", frequencyKHz: "28400"),
-        QuickSet(id: 12, label: "6m", frequencyKHz: "50125"),
-        QuickSet(id: 13, label: "2m", frequencyKHz: "144200"),
-        QuickSet(id: 14, label: "70cm", frequencyKHz: "432100")
+        QuickSet(id: 0, label: "80m", frequencyKHz: "3900", mode: .lsb),
+        QuickSet(id: 1, label: "60m", frequencyKHz: "5357", mode: .usb),
+        QuickSet(id: 2, label: "40m FT8", frequencyKHz: "7074", mode: .usb, dataMode: true),
+        QuickSet(id: 3, label: "40m SSB", frequencyKHz: "7200", mode: .lsb),
+        QuickSet(id: 4, label: "30m", frequencyKHz: "10136", mode: .usb, dataMode: true),
+        QuickSet(id: 5, label: "20m FT8", frequencyKHz: "14074", mode: .usb, dataMode: true),
+        QuickSet(id: 6, label: "20m SSB", frequencyKHz: "14200", mode: .usb),
+        QuickSet(id: 7, label: "17m", frequencyKHz: "18130", mode: .usb),
+        QuickSet(id: 8, label: "15m", frequencyKHz: "21300", mode: .usb),
+        QuickSet(id: 9, label: "12m", frequencyKHz: "24940", mode: .usb),
+        QuickSet(id: 10, label: "10m FT8", frequencyKHz: "28074", mode: .usb, dataMode: true),
+        QuickSet(id: 11, label: "10m SSB", frequencyKHz: "28400", mode: .usb),
+        QuickSet(id: 12, label: "6m", frequencyKHz: "50125", mode: .usb),
+        QuickSet(id: 13, label: "2m", frequencyKHz: "144200", mode: .usb),
+        QuickSet(id: 14, label: "70cm", frequencyKHz: "432100", mode: .usb)
     ]
 }
 
@@ -46,6 +85,7 @@ final class RadioAppModel {
     private static let quickSetsKey = "icom.quickSets.v1"
     private static let powerSourceKey = "icom.ic705.powerSource"
     private static let txGainKey = "icom.audio.transmitGainDB"
+    private static let tuningStepKey = "icom.vfo.tuningStepHz"
     private static let manageDataModKey = "icom.mod.manageData"
     private static let manageVoiceModKey = "icom.mod.manageVoice"
     private static let maxLogEntries = 500
@@ -60,8 +100,14 @@ final class RadioAppModel {
 
     private(set) var state = RadioState()
     var savedConnection: SavedConnection
+    private(set) var savedProfiles: [SavedRadioProfile]
+    private(set) var activeProfileID: UUID?
+
     var ic705PowerSource: IC705PowerSource {
         didSet { defaults.set(ic705PowerSource.rawValue, forKey: Self.powerSourceKey) }
+    }
+    var tuningStep: TuningStep {
+        didSet { defaults.set(tuningStep.rawValue, forKey: Self.tuningStepKey) }
     }
     var transmitGainDB: Double {
         didSet {
@@ -100,6 +146,7 @@ final class RadioAppModel {
     }()
 
     var isArmed: Bool { state.isPTTArmed }
+    var isReceiveMuted: Bool { audio.isReceiveMuted }
 
     var canArmVoice: Bool {
         state.phase.hasOpenSession
@@ -126,7 +173,11 @@ final class RadioAppModel {
     init(client: any RadioClientProtocol = RSBA1ClientActor(), defaults: UserDefaults = .standard) {
         self.client = client
         self.defaults = defaults
-        self.savedConnection = connectionStore.load() ?? SavedConnection()
+
+        let catalog = connectionStore.loadCatalog()
+        self.savedConnection = catalog.activeConnection
+        self.savedProfiles = catalog.profiles
+        self.activeProfileID = catalog.activeProfileID
 
         if let rawSource = defaults.string(forKey: Self.powerSourceKey),
            let source = IC705PowerSource(rawValue: rawSource) {
@@ -134,6 +185,9 @@ final class RadioAppModel {
         } else {
             self.ic705PowerSource = .external
         }
+
+        let storedStep = defaults.integer(forKey: Self.tuningStepKey)
+        self.tuningStep = TuningStep(rawValue: storedStep) ?? .khz1
 
         let storedGain = defaults.object(forKey: Self.txGainKey) as? Double ?? 0.0
         let clampedGain = min(max(storedGain, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -160,11 +214,20 @@ final class RadioAppModel {
         }
     }
 
+    // MARK: - Connection, Saved Radios & Remote Power
+
     func connect(using connection: SavedConnection? = nil) async {
+        await performConnect(using: connection, wakeRadio: false)
+    }
+
+    func wakeAndConnect(using connection: SavedConnection? = nil) async {
+        await performConnect(using: connection, wakeRadio: true)
+    }
+
+    private func performConnect(using connection: SavedConnection?, wakeRadio: Bool) async {
         let target = connection ?? savedConnection
         if let connection {
-            savedConnection = connection
-            try? connectionStore.save(connection)
+            try? saveCredentials(connection, asNewProfile: false)
         }
         activeErrorBanner = nil
         activeSessionID = UUID()
@@ -177,7 +240,11 @@ final class RadioAppModel {
         )
         await audio.start(foregroundActive: sceneActive)
         do {
-            try await client.connect(config: config)
+            if wakeRadio {
+                try await client.wakeAndConnect(config: config)
+            } else {
+                try await client.connect(config: config)
+            }
         } catch {
             appendLog(error.localizedDescription, isError: true)
             activeErrorBanner = error.localizedDescription
@@ -193,24 +260,139 @@ final class RadioAppModel {
         endBackgroundTask()
     }
 
-    func saveCredentials(_ connection: SavedConnection) throws {
+    func powerOffRadio() async {
+        await disarmAndStopTx(reason: "Radio standby")
+        if recording.isRecording { await recording.stop() }
+        do {
+            try await client.powerOffAndDisconnect()
+            appendLog("Radio placed in standby.", isError: false)
+        } catch {
+            reportActionError(error)
+            await client.disconnect()
+        }
+        await audio.stop()
+        liveActivity.end()
+        endBackgroundTask()
+    }
+
+    func saveCredentials(_ connection: SavedConnection, asNewProfile: Bool = false) throws {
         savedConnection = connection
-        try connectionStore.save(connection)
+        let trimmedHost = connection.host.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedHost.isEmpty {
+            if asNewProfile {
+                let entry = SavedRadioProfile(connection: connection)
+                savedProfiles.append(entry)
+                activeProfileID = entry.id
+            } else if let activeID = activeProfileID,
+                      let idx = savedProfiles.firstIndex(where: { $0.id == activeID }) {
+                savedProfiles[idx].connection = connection
+            } else if let matchIdx = savedProfiles.firstIndex(where: {
+                $0.connection.host.caseInsensitiveCompare(trimmedHost) == .orderedSame
+                    && $0.connection.profile == connection.profile
+            }) {
+                savedProfiles[matchIdx].connection = connection
+                activeProfileID = savedProfiles[matchIdx].id
+            } else {
+                let entry = SavedRadioProfile(connection: connection)
+                savedProfiles.append(entry)
+                activeProfileID = entry.id
+            }
+        }
+
+        try persistCatalog()
+    }
+
+    func selectSavedProfile(_ profile: SavedRadioProfile, connectImmediately: Bool) async {
+        activeProfileID = profile.id
+        savedConnection = profile.connection
+        try? persistCatalog()
+        if connectImmediately {
+            await connect(using: profile.connection)
+        }
+    }
+
+    func deleteSavedProfile(id: UUID) throws {
+        savedProfiles.removeAll { $0.id == id }
+        if activeProfileID == id {
+            if let first = savedProfiles.first {
+                activeProfileID = first.id
+                savedConnection = first.connection
+            } else {
+                activeProfileID = nil
+            }
+        }
+        try persistCatalog()
     }
 
     func clearSavedCredentials() throws {
         savedConnection = SavedConnection(profile: savedConnection.profile)
+        savedProfiles.removeAll()
+        activeProfileID = nil
         try connectionStore.clear()
     }
+
+    private func persistCatalog() throws {
+        let catalog = SavedConnectionCatalog(
+            activeProfileID: activeProfileID,
+            activeConnection: savedConnection,
+            profiles: savedProfiles
+        )
+        try connectionStore.saveCatalog(catalog)
+    }
+
+    // MARK: - VFO, Presets & Step Tuning
 
     func setFrequencyHz(_ hz: UInt64) async {
         do { try await client.setFrequencyHz(hz) }
         catch { reportActionError(error) }
     }
 
+    func cycleTuningStep() {
+        tuningStep = tuningStep.next
+    }
+
+    func stepFrequency(direction: Int) async {
+        guard state.phase.hasOpenSession, state.frequencyHz > 0 else { return }
+        let delta = Int64(tuningStep.rawValue) * Int64(direction)
+        let minHz = Int64(savedConnection.profile.minFrequencyHz)
+        let maxHz = Int64(savedConnection.profile.maxFrequencyHz)
+        let nextHz = UInt64(min(max(Int64(state.frequencyHz) + delta, minHz), maxHz))
+        await setFrequencyHz(nextHz)
+    }
+
+    func applyQuickSet(_ item: QuickSet) async {
+        guard let hz = FrequencyInput.hertz(fromKHz: item.frequencyKHz) else { return }
+        await setFrequencyHz(hz)
+        if let mode = item.mode {
+            await setOperatingMode(mode, dataMode: item.dataMode, filter: max(1, min(3, item.filter)))
+        }
+    }
+
+    func isQuickSetActive(_ item: QuickSet) -> Bool {
+        guard state.phase.hasOpenSession,
+              state.frequencyHz > 0,
+              let targetHz = FrequencyInput.hertz(fromKHz: item.frequencyKHz)
+        else {
+            return false
+        }
+        let diff = state.frequencyHz >= targetHz ? (state.frequencyHz - targetHz) : (targetHz - state.frequencyHz)
+        guard diff <= 500 else { return false }
+        if let mode = item.mode {
+            return state.unsupportedModeCode == nil && state.mode == mode && state.dataMode == item.dataMode
+        }
+        return true
+    }
+
     func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async {
         do { try await client.setOperatingMode(mode, dataMode: dataMode, filter: filter) }
         catch { reportActionError(error) }
+    }
+
+    // MARK: - Front End, DSP, RF Gain & Compressor
+
+    func toggleReceiveMute() {
+        audio.isReceiveMuted.toggle()
     }
 
     func cyclePreamp() async {
@@ -224,8 +406,18 @@ final class RadioAppModel {
         catch { reportActionError(error) }
     }
 
+    func toggleAttenuator() async {
+        do { try await client.setAttenuator(!state.attenuatorEnabled) }
+        catch { reportActionError(error) }
+    }
+
     func toggleNoiseBlanker() async {
         do { try await client.setNoiseBlanker(!state.noiseBlankerEnabled) }
+        catch { reportActionError(error) }
+    }
+
+    func setNoiseBlankerLevelPercent(_ percent: Int) async {
+        do { try await client.setNoiseBlankerLevelPercent(percent) }
         catch { reportActionError(error) }
     }
 
@@ -234,8 +426,60 @@ final class RadioAppModel {
         catch { reportActionError(error) }
     }
 
+    func setNoiseReductionLevelPercent(_ percent: Int) async {
+        do { try await client.setNoiseReductionLevelPercent(percent) }
+        catch { reportActionError(error) }
+    }
+
+    func toggleAutoNotch() async {
+        do { try await client.setAutoNotch(!state.autoNotchEnabled) }
+        catch { reportActionError(error) }
+    }
+
+    func toggleCompressor() async {
+        do { try await client.setCompressor(!state.compressorEnabled) }
+        catch { reportActionError(error) }
+    }
+
+    func setRFGainPercent(_ percent: Int) async {
+        do { try await client.setRFGainPercent(percent) }
+        catch { reportActionError(error) }
+    }
+
     func setRFPowerPercent(_ percent: Int) async {
         do { try await client.setRFPowerPercent(percent) }
+        catch { reportActionError(error) }
+    }
+
+    // MARK: - VFO A/B, Split, Duplex & CTCSS Tone
+
+    func selectVFO(_ slot: VFOSlot) async {
+        do { try await client.selectVFO(slot) }
+        catch { reportActionError(error) }
+    }
+
+    func equalizeVFOs() async {
+        do { try await client.equalizeVFOs() }
+        catch { reportActionError(error) }
+    }
+
+    func swapVFOs() async {
+        do { try await client.swapVFOs() }
+        catch { reportActionError(error) }
+    }
+
+    func setSplitDuplex(_ mode: SplitDuplexMode) async {
+        do { try await client.setSplitDuplex(mode) }
+        catch { reportActionError(error) }
+    }
+
+    func setRepeaterToneMode(_ mode: RepeaterToneMode) async {
+        do { try await client.setRepeaterToneMode(mode) }
+        catch { reportActionError(error) }
+    }
+
+    func setRepeaterToneTenthsHz(_ tenthsHz: UInt16) async {
+        do { try await client.setRepeaterToneTenthsHz(tenthsHz) }
         catch { reportActionError(error) }
     }
 
@@ -245,6 +489,8 @@ final class RadioAppModel {
         do { try await client.setModulationManagement(path, enabled: enabled) }
         catch { reportActionError(error) }
     }
+
+    // MARK: - PTT, Tune & Recording
 
     func setArmed(_ armed: Bool) async {
         if armed {
@@ -481,6 +727,7 @@ final class RadioAppModel {
 
     private func beginBackgroundDisconnect() {
         guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIBackgroundTaskIdentifier.invalid
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "IcomRemoteDisconnect") { [weak self] in
             Task { @MainActor [weak self] in
                 self?.endBackgroundTask()
@@ -502,7 +749,7 @@ final class RadioAppModel {
     private func syncLiveActivity() {
         liveActivity.sync(
             sessionID: activeSessionID,
-            radioName: state.connectedRadioName.isEmpty ? savedConnection.profile.name : state.connectedRadioName,
+            radioName: state.connectedRadioName.isEmpty ? savedConnection.displayTitle : state.connectedRadioName,
             state: state,
             isRecording: recording.isRecording,
             recordingStartDate: recording.recordingStartDate,

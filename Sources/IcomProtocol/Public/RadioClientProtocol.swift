@@ -8,13 +8,27 @@ public protocol RadioClientProtocol: Sendable {
     nonisolated var rxAudioFrames: AsyncStream<Data> { get }
 
     func connect(config: RadioConnectionConfig) async throws
+    func wakeAndConnect(config: RadioConnectionConfig) async throws
     func disconnect() async
+    func powerOffAndDisconnect() async throws
 
     func setFrequencyHz(_ hz: UInt64) async throws
     func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async throws
     func setPreamp(_ mode: PreampMode) async throws
+    func setAttenuator(_ enabled: Bool) async throws
     func setNoiseBlanker(_ enabled: Bool) async throws
+    func setNoiseBlankerLevelPercent(_ percent: Int) async throws
     func setNoiseReduction(_ enabled: Bool) async throws
+    func setNoiseReductionLevelPercent(_ percent: Int) async throws
+    func setAutoNotch(_ enabled: Bool) async throws
+    func setCompressor(_ enabled: Bool) async throws
+    func setRFGainPercent(_ percent: Int) async throws
+    func selectVFO(_ slot: VFOSlot) async throws
+    func equalizeVFOs() async throws
+    func swapVFOs() async throws
+    func setSplitDuplex(_ mode: SplitDuplexMode) async throws
+    func setRepeaterToneMode(_ mode: RepeaterToneMode) async throws
+    func setRepeaterToneTenthsHz(_ tenthsHz: UInt16) async throws
     func setRFPowerPercent(_ percent: Int) async throws
     func setModulationManagement(_ path: ModulationPath, enabled: Bool) async throws
 

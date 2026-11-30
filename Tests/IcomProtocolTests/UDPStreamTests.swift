@@ -231,7 +231,7 @@ struct UDPStreamTests {
         #expect(expired.ready == [Data([12]), Data([13])])
     }
 
-    @Test("RxSequenceTracker resyncs on >50 forward gap and >=20 consecutive backwards packets")
+    @Test("RxSequenceTracker resyncs on >50 forward/backward jumps and >=20 small backwards packets")
     func testRxSequenceTrackerResyncs() {
         var tracker = RxSequenceTracker()
         let t0 = ContinuousClock.now
@@ -240,12 +240,21 @@ struct UDPStreamTests {
         // Forward jump of 51 (> 50) flushes and resyncs.
         #expect(tracker.ingest(sequence: 152, data: Data([152]), now: t0) == [Data([152])])
 
-        // 19 backwards packets are ignored; 20th triggers counter-reset resync.
-        for i in 1...19 {
-            #expect(tracker.ingest(sequence: UInt16(i), data: Data([UInt8(i)]), now: t0).isEmpty)
+        // Large backward jump (< -50, e.g. sender stream restart back to 1) resyncs immediately!
+        #expect(tracker.ingest(sequence: 1, data: Data([1]), now: t0) == [Data([1])])
+        #expect(tracker.ingest(sequence: 50, data: Data([50]), now: t0).isEmpty)
+        let poll = tracker.pollRetransmit(now: t0.advanced(by: .milliseconds(500)), rtt: .milliseconds(10))
+        _ = poll
+        tracker.reset()
+
+        #expect(tracker.ingest(sequence: 60, data: Data([60]), now: t0) == [Data([60])])
+        // Small backwards packets (-20 ... -2 within [-50, -1]): 19 ignored, 20th triggers resync.
+        for i in 0..<19 {
+            let seq = UInt16(35 + i)
+            #expect(tracker.ingest(sequence: seq, data: Data([UInt8(seq)]), now: t0).isEmpty)
         }
-        #expect(tracker.ingest(sequence: 20, data: Data([20]), now: t0) == [Data([20])])
-        #expect(tracker.ingest(sequence: 21, data: Data([21]), now: t0) == [Data([21])])
+        #expect(tracker.ingest(sequence: 54, data: Data([54]), now: t0) == [Data([54])])
+        #expect(tracker.ingest(sequence: 55, data: Data([55]), now: t0) == [Data([55])])
     }
 
     // MARK: - UDPStreamActor Handshake & Ping

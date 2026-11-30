@@ -3,23 +3,79 @@ import Foundation
 import IcomProtocol
 import Security
 
-/// Saved radio connection profile persisted in the iOS Keychain.
+/// Saved radio connection credentials persisted in the iOS Keychain.
 struct SavedConnection: Codable, Equatable, Sendable {
+    var name: String
     var host: String
     var username: String
     var password: String
     var profile: RadioProfile
 
     init(
+        name: String = "",
         host: String = "",
         username: String = "",
         password: String = "",
         profile: RadioProfile = .ic7300mk2
     ) {
+        self.name = name
         self.host = host
         self.username = username
         self.password = password
         self.profile = profile
+    }
+
+    var displayTitle: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        let hostTrimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return hostTrimmed.isEmpty ? profile.name : "\(profile.name) (\(hostTrimmed))"
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, host, username, password, profile
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.host = try container.decode(String.self, forKey: .host)
+        self.username = try container.decode(String.self, forKey: .username)
+        self.password = try container.decode(String.self, forKey: .password)
+        self.profile = try container.decode(RadioProfile.self, forKey: .profile)
+    }
+}
+
+/// Named saved radio entry for one-tap rig switching.
+struct SavedRadioProfile: Codable, Identifiable, Equatable, Sendable {
+    var id: UUID
+    var connection: SavedConnection
+
+    init(id: UUID = UUID(), connection: SavedConnection) {
+        self.id = id
+        self.connection = connection
+    }
+
+    var displayTitle: String {
+        connection.displayTitle
+    }
+}
+
+struct SavedConnectionCatalog: Codable, Equatable, Sendable {
+    var activeProfileID: UUID?
+    var activeConnection: SavedConnection
+    var profiles: [SavedRadioProfile]
+
+    init(
+        activeProfileID: UUID? = nil,
+        activeConnection: SavedConnection = SavedConnection(),
+        profiles: [SavedRadioProfile] = []
+    ) {
+        self.activeProfileID = activeProfileID
+        self.activeConnection = activeConnection
+        self.profiles = profiles
     }
 }
 
@@ -40,7 +96,8 @@ enum ConnectionStoreError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Persists `SavedConnection` in a single Keychain generic-password item.
+/// Persists both the active connection and named radio profiles in the iOS Keychain,
+/// automatically migrating legacy single-connection entries.
 struct ConnectionStore: Sendable {
     private let service: String
     private let account: String
@@ -53,7 +110,7 @@ struct ConnectionStore: Sendable {
         self.account = account
     }
 
-    func load() -> SavedConnection? {
+    func loadCatalog() -> SavedConnectionCatalog {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -65,13 +122,30 @@ struct ConnectionStore: Sendable {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else {
-            return nil
+            return SavedConnectionCatalog()
         }
-        return try? JSONDecoder().decode(SavedConnection.self, from: data)
+
+        if let catalog = try? JSONDecoder().decode(SavedConnectionCatalog.self, from: data) {
+            return catalog
+        }
+
+        if let legacy = try? JSONDecoder().decode(SavedConnection.self, from: data) {
+            if !legacy.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let migrated = SavedRadioProfile(connection: legacy)
+                return SavedConnectionCatalog(
+                    activeProfileID: migrated.id,
+                    activeConnection: legacy,
+                    profiles: [migrated]
+                )
+            }
+            return SavedConnectionCatalog(activeConnection: legacy)
+        }
+
+        return SavedConnectionCatalog()
     }
 
-    func save(_ connection: SavedConnection) throws {
-        guard let data = try? JSONEncoder().encode(connection) else {
+    func saveCatalog(_ catalog: SavedConnectionCatalog) throws {
+        guard let data = try? JSONEncoder().encode(catalog) else {
             throw ConnectionStoreError.encodingFailed
         }
 

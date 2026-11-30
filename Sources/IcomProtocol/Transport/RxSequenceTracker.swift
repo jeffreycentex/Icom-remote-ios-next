@@ -43,6 +43,11 @@ public struct RxSequenceTracker: Sendable {
 
         let distance = Self.signedDistance(from: expected, to: sequence)
 
+        if distance < -maxMissingJump {
+            // Sender restarted sequence numbering (e.g. stream reopen/re-handshake).
+            return resync(to: sequence, data: data)
+        }
+
         if distance < 0 {
             consecutiveBackwardsCount += 1
             if consecutiveBackwardsCount >= Self.backwardsResetThreshold {
@@ -126,6 +131,13 @@ public struct RxSequenceTracker: Sendable {
         }
 
         return (ready, missingToRequest)
+    }
+
+    public mutating func reset() {
+        expectedSeq = nil
+        buffered.removeAll(keepingCapacity: false)
+        missing.removeAll(keepingCapacity: false)
+        consecutiveBackwardsCount = 0
     }
 
     private mutating func resync(to sequence: UInt16, data: Data) -> [Data] {

@@ -523,4 +523,21 @@ struct CIVEngineTests {
         #expect(FrequencyInput.megahertz(7_074_000) == "7.074")
         #expect(FrequencyInput.megahertz(14_000_000) == "14")
     }
+
+    @Test("CTCSS 3-byte BCD tone encoding and decoding matches wfview wire format")
+    func ctcssToneRoundTrip() {
+        let pl88_5 = CIVCodec.encodeCTCSSTenths(885)
+        #expect(pl88_5 == [0x00, 0x08, 0x85])
+        #expect(CIVCodec.decodeCTCSSTenths(Data(pl88_5)) == 885)
+
+        let pl127_3 = CIVCodec.encodeCTCSSTenths(1273)
+        #expect(pl127_3 == [0x00, 0x12, 0x73])
+        #expect(CIVCodec.decodeCTCSSTenths(Data(pl127_3)) == 1273)
+
+        let pl254_1 = CIVCodec.encodeCTCSSTenths(2541)
+        #expect(pl254_1 == [0x00, 0x25, 0x41])
+        #expect(CIVCodec.decodeCTCSSTenths(Data(pl254_1)) == 2541)
+        #expect(CTCSSTone.format(885) == "88.5 Hz")
+        #expect(CTCSSTone.format(1000, includeUnit: false) == "100.0")
+    }
 }

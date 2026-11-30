@@ -10,6 +10,7 @@ struct ConnectionSettingsView: View {
     @State private var draft: SavedConnection
     @State private var statusFeedback: String?
     @State private var showingRecordingDetails = false
+    @State private var confirmingStandby = false
 
     init(model: RadioAppModel) {
         self.model = model
@@ -35,7 +36,46 @@ struct ConnectionSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if !model.savedProfiles.isEmpty {
+                    Section("Saved Radios") {
+                        ForEach(model.savedProfiles) { profile in
+                            Button {
+                                Task {
+                                    await model.selectSavedProfile(profile, connectImmediately: false)
+                                    draft = profile.connection
+                                    statusFeedback = "Loaded \(profile.displayTitle)."
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(profile.displayTitle)
+                                            .foregroundStyle(.primary)
+                                            .font(.subheadline.weight(.medium))
+                                        Text("\(profile.connection.profile.name) · \(profile.connection.host)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if profile.id == model.activeProfileID {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.tint)
+                                    }
+                                }
+                            }
+                        }
+                        .onDelete { offsets in
+                            for index in offsets {
+                                let id = model.savedProfiles[index].id
+                                try? model.deleteSavedProfile(id: id)
+                            }
+                            draft = model.savedConnection
+                        }
+                    }
+                }
+
                 Section("Radio & Network") {
+                    TextField("Nickname (optional, e.g. Shack 7300)", text: $draft.name)
+
                     Picker("Profile", selection: $draft.profile) {
                         ForEach(RadioProfile.allCases, id: \.self) { profile in
                             Text(profile.name).tag(profile)
@@ -65,16 +105,29 @@ struct ConnectionSettingsView: View {
                             .foregroundStyle(.red)
                     }
 
-                    HStack {
+                    HStack(spacing: 10) {
                         Button("Save") {
                             do {
-                                try model.saveCredentials(draft)
+                                try model.saveCredentials(draft, asNewProfile: false)
                                 statusFeedback = "Saved in Keychain."
                             } catch {
                                 statusFeedback = error.localizedDescription
                             }
                         }
+                        .disabled(!credentialsValid)
+
+                        Button("Save as New") {
+                            do {
+                                try model.saveCredentials(draft, asNewProfile: true)
+                                statusFeedback = "Added \(draft.displayTitle)."
+                            } catch {
+                                statusFeedback = error.localizedDescription
+                            }
+                        }
+                        .disabled(!credentialsValid)
+
                         Spacer()
+
                         Button("Connect") {
                             Task {
                                 await model.connect(using: draft)
@@ -85,11 +138,33 @@ struct ConnectionSettingsView: View {
                         .disabled(!credentialsValid)
                     }
 
-                    Button("Clear Saved Credentials", role: .destructive) {
+                    HStack {
+                        Button {
+                            Task {
+                                await model.wakeAndConnect(using: draft)
+                                dismiss()
+                            }
+                        } label: {
+                            Label("Wake & Connect (LAN)", systemImage: "power")
+                        }
+                        .disabled(!credentialsValid)
+
+                        Spacer()
+
+                        if model.state.phase.hasOpenSession {
+                            Button(role: .destructive) {
+                                confirmingStandby = true
+                            } label: {
+                                Label("Standby Off", systemImage: "moon.zzz")
+                            }
+                        }
+                    }
+
+                    Button("Clear All Saved Radios", role: .destructive) {
                         do {
                             try model.clearSavedCredentials()
                             draft = model.savedConnection
-                            statusFeedback = "Credentials cleared."
+                            statusFeedback = "Saved radios cleared."
                         } catch {
                             statusFeedback = error.localizedDescription
                         }
@@ -190,6 +265,21 @@ struct ConnectionSettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "Place Radio in Standby?",
+                isPresented: $confirmingStandby,
+                titleVisibility: .visible
+            ) {
+                Button("Power Off (Standby)", role: .destructive) {
+                    Task {
+                        await model.powerOffRadio()
+                        dismiss()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Sends CI-V power-off (18 00) and disconnects this session.")
             }
             .sheet(isPresented: $showingRecordingDetails) {
                 RecordingDetailsView(model: model)

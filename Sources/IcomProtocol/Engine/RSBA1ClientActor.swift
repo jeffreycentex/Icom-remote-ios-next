@@ -19,7 +19,7 @@ public struct RSBA1TimingConfig: Sendable {
         loginTimeout: Duration = .seconds(5),
         streamGrantTimeout: Duration = .seconds(5),
         tokenRenewalInterval: Duration = .seconds(60),
-        civWatchdogInterval: Duration = .seconds(2),
+        civWatchdogInterval: Duration = .seconds(5),
         audioWatchdogInterval: Duration = .seconds(30),
         statusPollInterval: Duration = .seconds(1),
         txMeterPollInterval: Duration = .milliseconds(250),
@@ -82,6 +82,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private var tuneCancelled = false
     private var isDisconnecting = false
     private var idlePollCounter: UInt64 = 0
+    private var civStallCount: Int = 0
+    private var audioStallAlerted = false
     private var txPCMBuffer = Data()
 
     private var lastCIVReceivedAt: ContinuousClock.Instant = .now
@@ -143,6 +145,14 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     // MARK: - Connection Lifecycle
 
     public func connect(config: RadioConnectionConfig) async throws {
+        try await establishSession(config: config, sendWakePowerOn: false)
+    }
+
+    public func wakeAndConnect(config: RadioConnectionConfig) async throws {
+        try await establishSession(config: config, sendWakePowerOn: true)
+    }
+
+    private func establishSession(config: RadioConnectionConfig, sendWakePowerOn: Bool) async throws {
         if state.phase != .disconnected || controlStream != nil {
             await disconnect()
         }
@@ -153,7 +163,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             state.managesVoiceMod = managesVoiceModPref
             state.phase = .connecting
             state.civAddress = config.profile.defaultCIVAddress
-            state.statusMessage = "Connecting to \(config.host)..."
+            state.statusMessage = sendWakePowerOn ? "Waking \(config.host)..." : "Connecting to \(config.host)..."
             publishState()
 
             let encodedUser = try Passcode.encode(config.username)
@@ -279,8 +289,13 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             )
             try await civ.sendTracked(civOpen)
 
+            if sendWakePowerOn {
+                _ = try? await executeCIV([0x18, 0x01]) { $0.isAck }
+                await waitForRadioBootAfterWake()
+            }
+
             // 5. Initial Transceiver State, Unkey Safety, Crash Recovery & Modulation Setup
-            try await queryInitialState()
+            try await queryInitialState(config: config)
             if state.isTransmitting {
                 _ = try await executeCIV([0x1C, 0x00, 0x00]) { frame in
                     frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
@@ -305,6 +320,22 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             await cleanupAfterConnectFailure(error)
             throw error
         }
+    }
+
+    public func powerOffAndDisconnect() async throws {
+        _ = try requireReadyForControl()
+        if ownsVoicePTT || state.transmitUncertain {
+            await stopPTT(reason: "Powering off", forceRadioUnkey: true)
+        }
+        if ownsToneTune || state.isTuning {
+            await cancelTune()
+        }
+        if let config = activeConfig {
+            try? await restorePendingTuneIfNeeded(config: config)
+            await restoreModulationPathsOnDisconnect(config: config)
+        }
+        _ = try? await executeCIV([0x18, 0x00]) { $0.isAck }
+        await disconnect()
     }
 
     public func disconnect() async {
@@ -457,6 +488,158 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x40)
         }
         state.noiseReductionEnabled = enabled
+        publishState()
+    }
+
+    public func setAttenuator(_ enabled: Bool) async throws {
+        let config = try requireReadyForControl()
+        guard config.profile.supportsAttenuator else {
+            throw RadioClientError.invalidInput("\(config.profile.name) does not have a hardware attenuator")
+        }
+        _ = try await executeCIV([0x11, enabled ? 0x20 : 0x00]) { frame in
+            frame.isAck || frame.command == 0x11
+        }
+        state.attenuatorEnabled = enabled
+        publishState()
+    }
+
+    public func setNoiseBlankerLevelPercent(_ percent: Int) async throws {
+        _ = try requireReadyForControl()
+        guard (0...100).contains(percent) else {
+            throw RadioClientError.invalidInput("NB level must be 0...100%")
+        }
+        let raw = UInt8((Double(percent) / 100.0 * 255.0).rounded())
+        let payload = [UInt8(0x14), 0x12] + CIVCodec.encodeLevel0To255(raw)
+        _ = try await executeCIV(payload) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x12)
+        }
+        state.noiseBlankerLevelRaw = raw
+        state.noiseBlankerLevelPercent = percent
+        publishState()
+    }
+
+    public func setNoiseReductionLevelPercent(_ percent: Int) async throws {
+        _ = try requireReadyForControl()
+        guard (0...100).contains(percent) else {
+            throw RadioClientError.invalidInput("NR level must be 0...100%")
+        }
+        let raw = UInt8((Double(percent) / 100.0 * 255.0).rounded())
+        let payload = [UInt8(0x14), 0x06] + CIVCodec.encodeLevel0To255(raw)
+        _ = try await executeCIV(payload) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x06)
+        }
+        state.noiseReductionLevelRaw = raw
+        state.noiseReductionLevelPercent = percent
+        publishState()
+    }
+
+    public func setAutoNotch(_ enabled: Bool) async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x16, 0x41, enabled ? 0x01 : 0x00]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x41)
+        }
+        state.autoNotchEnabled = enabled
+        publishState()
+    }
+
+    public func setCompressor(_ enabled: Bool) async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x16, 0x44, enabled ? 0x01 : 0x00]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x16, sub: 0x44)
+        }
+        state.compressorEnabled = enabled
+        publishState()
+    }
+
+    public func setRFGainPercent(_ percent: Int) async throws {
+        _ = try requireReadyForControl()
+        guard (0...100).contains(percent) else {
+            throw RadioClientError.invalidInput("RF gain must be 0...100%")
+        }
+        let raw = UInt8((Double(percent) / 100.0 * 255.0).rounded())
+        let payload = [UInt8(0x14), 0x02] + CIVCodec.encodeLevel0To255(raw)
+        _ = try await executeCIV(payload) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x02)
+        }
+        state.rfGainRaw = raw
+        state.rfGainPercent = percent
+        publishState()
+    }
+
+    public func selectVFO(_ slot: VFOSlot) async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x07, slot.rawValue]) { frame in
+            frame.isAck || frame.command == 0x07
+        }
+        state.activeVFO = slot
+        _ = try? await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
+        _ = try? await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
+        _ = try? await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
+        disarmIfVoicePathInvalid()
+        publishState()
+    }
+
+    public func equalizeVFOs() async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x07, 0xA0]) { frame in
+            frame.isAck || frame.command == 0x07
+        }
+    }
+
+    public func swapVFOs() async throws {
+        _ = try requireReadyForControl()
+        _ = try await executeCIV([0x07, 0xB0]) { frame in
+            frame.isAck || frame.command == 0x07
+        }
+        _ = try? await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
+        _ = try? await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
+        _ = try? await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
+        disarmIfVoicePathInvalid()
+        publishState()
+    }
+
+    public func setSplitDuplex(_ mode: SplitDuplexMode) async throws {
+        _ = try requireReadyForControl()
+        let wireCode: UInt8
+        switch mode {
+        case .off:
+            wireCode = (state.splitDuplexMode == .dupMinus || state.splitDuplexMode == .dupPlus) ? 0x10 : 0x00
+        case .split, .dupMinus, .dupPlus:
+            wireCode = mode.rawValue
+        }
+        _ = try await executeCIV([0x0F, wireCode]) { frame in
+            frame.isAck || frame.command == 0x0F
+        }
+        state.splitDuplexMode = mode
+        publishState()
+    }
+
+    public func setRepeaterToneMode(_ mode: RepeaterToneMode) async throws {
+        _ = try requireReadyForControl()
+        switch mode {
+        case .off:
+            _ = try await executeCIV([0x16, 0x42, 0x00]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x42) }
+            _ = try await executeCIV([0x16, 0x43, 0x00]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x43) }
+        case .tone:
+            _ = try await executeCIV([0x16, 0x43, 0x00]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x43) }
+            _ = try await executeCIV([0x16, 0x42, 0x01]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x42) }
+        case .tsql:
+            _ = try await executeCIV([0x16, 0x42, 0x00]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x42) }
+            _ = try await executeCIV([0x16, 0x43, 0x01]) { $0.isAck || Self.isSubcommandReply($0, command: 0x16, sub: 0x43) }
+        }
+        state.repeaterToneMode = mode
+        publishState()
+    }
+
+    public func setRepeaterToneTenthsHz(_ tenthsHz: UInt16) async throws {
+        _ = try requireReadyForControl()
+        guard CTCSSTone.standardTenthsHz.contains(tenthsHz) else {
+            throw RadioClientError.invalidInput("Unsupported CTCSS tone frequency")
+        }
+        let bcd = CIVCodec.encodeCTCSSTenths(tenthsHz)
+        _ = try await executeCIV([0x1B, 0x00] + bcd) { $0.isAck || Self.isSubcommandReply($0, command: 0x1B, sub: 0x00) }
+        _ = try await executeCIV([0x1B, 0x01] + bcd) { $0.isAck || Self.isSubcommandReply($0, command: 0x1B, sub: 0x01) }
+        state.repeaterToneTenthsHz = tenthsHz
         publishState()
     }
 
@@ -991,6 +1174,10 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         case .payload(let pkt):
             guard let civBytes = RSBA1Packet.parseCIVData(pkt) else { return }
             lastCIVReceivedAt = .now
+            if civStallCount > 0 {
+                civStallCount = 0
+                eventContinuation.yield(.log("CI-V stream recovered."))
+            }
             let frames = civDefragmenter.feed(civBytes)
             for frame in frames {
                 handleInboundCIVFrame(frame)
@@ -1021,6 +1208,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         case .payload(let pkt):
             guard let pcm = RSBA1Packet.parseAudioPayload(pkt) else { return }
             lastAudioReceivedAt = .now
+            audioStallAlerted = false
             rxAudioContinuation.yield(pcm)
         case .remoteDisconnected, .socketClosed:
             if state.phase.hasOpenSession && !isDisconnecting {
@@ -1066,10 +1254,41 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                     changed = true
                 }
             }
+        case 0x0F where frame.payload.count >= 2:
+            let code = frame.payload[idx + 1]
+            let parsed: SplitDuplexMode
+            switch code {
+            case 0x01: parsed = .split
+            case 0x11: parsed = .dupMinus
+            case 0x12: parsed = .dupPlus
+            default: parsed = .off
+            }
+            if state.splitDuplexMode != parsed {
+                state.splitDuplexMode = parsed
+                changed = true
+            }
+        case 0x11 where frame.payload.count >= 2:
+            let att = frame.payload[idx + 1] != 0
+            if state.attenuatorEnabled != att {
+                state.attenuatorEnabled = att
+                changed = true
+            }
         case 0x1A where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x06:
             let dataMode = frame.payload[idx + 2] != 0
             if state.dataMode != dataMode {
                 state.dataMode = dataMode
+                changed = true
+            }
+        case 0x1A where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x09:
+            let ovf = frame.payload[idx + 2] != 0
+            if state.ovfDetected != ovf {
+                state.ovfDetected = ovf
+                changed = true
+            }
+        case 0x1B where frame.payload.count >= 5 && (frame.payload[idx + 1] == 0x00 || frame.payload[idx + 1] == 0x01):
+            if let tenths = CIVCodec.decodeCTCSSTenths(Data(frame.payload.dropFirst(2).prefix(3))),
+               state.repeaterToneTenthsHz != tenths {
+                state.repeaterToneTenthsHz = tenths
                 changed = true
             }
         case 0x1C where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x00:
@@ -1084,12 +1303,25 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 state.tunerState = tuner
                 changed = true
             }
-        case 0x14 where frame.payload.count >= 4 && frame.payload[idx + 1] == 0x0A:
+        case 0x14 where frame.payload.count >= 4:
+            let sub = frame.payload[idx + 1]
             if let raw = CIVCodec.decodeLevel0To255(Data(frame.payload.dropFirst(2).prefix(2))) {
                 let pct = Int((Double(raw) / 255.0 * 100.0).rounded())
-                if state.rfPowerRaw != raw || state.rfPowerPercent != pct {
+                if sub == 0x0A && (state.rfPowerRaw != raw || state.rfPowerPercent != pct) {
                     state.rfPowerRaw = raw
                     state.rfPowerPercent = pct
+                    changed = true
+                } else if sub == 0x02 && (state.rfGainRaw != raw || state.rfGainPercent != pct) {
+                    state.rfGainRaw = raw
+                    state.rfGainPercent = pct
+                    changed = true
+                } else if sub == 0x06 && (state.noiseReductionLevelRaw != raw || state.noiseReductionLevelPercent != pct) {
+                    state.noiseReductionLevelRaw = raw
+                    state.noiseReductionLevelPercent = pct
+                    changed = true
+                } else if sub == 0x12 && (state.noiseBlankerLevelRaw != raw || state.noiseBlankerLevelPercent != pct) {
+                    state.noiseBlankerLevelRaw = raw
+                    state.noiseBlankerLevelPercent = pct
                     changed = true
                 }
             }
@@ -1126,6 +1358,32 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 let nr = raw != 0
                 if state.noiseReductionEnabled != nr {
                     state.noiseReductionEnabled = nr
+                    changed = true
+                }
+            } else if sub == 0x41 {
+                let anf = raw != 0
+                if state.autoNotchEnabled != anf {
+                    state.autoNotchEnabled = anf
+                    changed = true
+                }
+            } else if sub == 0x42 {
+                let toneOn = raw != 0
+                let updated: RepeaterToneMode = toneOn ? .tone : (state.repeaterToneMode == .tone ? .off : state.repeaterToneMode)
+                if state.repeaterToneMode != updated {
+                    state.repeaterToneMode = updated
+                    changed = true
+                }
+            } else if sub == 0x43 {
+                let tsqlOn = raw != 0
+                let updated: RepeaterToneMode = tsqlOn ? .tsql : (state.repeaterToneMode == .tsql ? .off : state.repeaterToneMode)
+                if state.repeaterToneMode != updated {
+                    state.repeaterToneMode = updated
+                    changed = true
+                }
+            } else if sub == 0x44 {
+                let comp = raw != 0
+                if state.compressorEnabled != comp {
+                    state.compressorEnabled = comp
                     changed = true
                 }
             }
@@ -1217,22 +1475,57 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
         if lastCIVReceivedAt.duration(to: now) >= timing.civWatchdogInterval {
             lastCIVReceivedAt = now
-            eventContinuation.yield(.log("CI-V watchdog: requesting data start"))
+            civStallCount += 1
+
+            if civStallCount == 1 {
+                eventContinuation.yield(.log("CI-V watchdog: requesting data start"))
+            }
+
             if let civ = civStream {
+                if civStallCount >= 3, !ownsVoicePTT, !ownsToneTune {
+                    // Self-heal if the radio timed out the CI-V UDP session during an OS/network pause.
+                    if let control = controlStream, let radio = discoveredRadio, let audio = audioStream {
+                        let req = RSBA1Packet.streamRequest(
+                            senderID: await control.localSID,
+                            receiverID: await control.remoteSID,
+                            innerSeq: nextControlInnerSeq(),
+                            tokRequest: tokRequest,
+                            token: token,
+                            radio: radio,
+                            encodedUsername: encodedUsername,
+                            civLocalPort: await civ.boundLocalPort,
+                            audioLocalPort: await audio.boundLocalPort
+                        )
+                        try? await control.sendTracked(req)
+                    }
+                    try? await civ.rehandshake()
+                    civSendSeq = 0
+                } else {
+                    await civ.resetRxSequence()
+                }
+
+                let magic: UInt8 = (civStallCount.isMultiple(of: 2)) ? 0x05 : 0x04
                 let reopen = RSBA1Packet.civOpenClose(
                     senderID: await civ.localSID,
                     receiverID: await civ.remoteSID,
                     sendSeq: nextCIVSeq(),
                     isClose: false,
-                    openMagic: 0x04
+                    openMagic: magic
                 )
                 try? await civ.sendTracked(reopen)
+                try? await sendCIVFireAndForget([0x03])
             }
         }
 
         if lastAudioReceivedAt.duration(to: now) >= timing.audioWatchdogInterval {
             lastAudioReceivedAt = now
-            eventContinuation.yield(.log("Audio watchdog: RX audio stalled"))
+            if !audioStallAlerted {
+                audioStallAlerted = true
+                eventContinuation.yield(.log("Audio watchdog: RX audio stalled"))
+            }
+            if !ownsVoicePTT, !ownsToneTune, let audio = audioStream {
+                try? await audio.rehandshake()
+            }
         }
     }
 
@@ -1253,9 +1546,12 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         } else {
             idlePollCounter &+= 1
             if idlePollCounter.isMultiple(of: 4) {
-                commands = [[0x15, 0x02], [0x03], [0x16, 0x02], [0x16, 0x22], [0x16, 0x40]]
+                commands = [
+                    [0x15, 0x02], [0x1A, 0x09], [0x03],
+                    [0x16, 0x02], [0x16, 0x22], [0x16, 0x40], [0x16, 0x41], [0x16, 0x44], [0x0F]
+                ]
             } else {
-                commands = [[0x15, 0x02], [0x03]]
+                commands = [[0x15, 0x02], [0x1A, 0x09], [0x03]]
             }
         }
 
@@ -1267,16 +1563,40 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
     // MARK: - Initial Queries, Modulation & Tune Journaling
 
-    private func queryInitialState() async throws {
+    private func waitForRadioBootAfterWake() async {
+        for _ in 0..<6 {
+            if (try? await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }) != nil {
+                return
+            }
+            try? await Task.sleep(for: timing.civRetryInterval)
+        }
+    }
+
+    private func queryInitialState(config: RadioConnectionConfig) async throws {
         idlePollCounter = 0
+        civStallCount = 0
+        audioStallAlerted = false
         _ = try await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
         _ = try await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
         _ = try await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
         _ = try await executeCIV([0x1C, 0x00]) { Self.isSubcommandReply($0, command: 0x1C, sub: 0x00) }
         _ = try await executeCIV([0x14, 0x0A]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x0A) }
+        _ = try? await executeCIV([0x14, 0x02]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x02) }
+        _ = try? await executeCIV([0x14, 0x06]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x06) }
+        _ = try? await executeCIV([0x14, 0x12]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x12) }
         _ = try await executeCIV([0x16, 0x02]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x02) }
+        if config.profile.supportsAttenuator {
+            _ = try? await executeCIV([0x11]) { $0.command == 0x11 }
+        }
         _ = try await executeCIV([0x16, 0x22]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x22) }
         _ = try await executeCIV([0x16, 0x40]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x40) }
+        _ = try? await executeCIV([0x16, 0x41]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x41) }
+        _ = try? await executeCIV([0x16, 0x44]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x44) }
+        _ = try? await executeCIV([0x1A, 0x09]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x09) }
+        _ = try? await executeCIV([0x0F]) { $0.command == 0x0F }
+        _ = try? await executeCIV([0x16, 0x42]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x42) }
+        _ = try? await executeCIV([0x16, 0x43]) { Self.isSubcommandReply($0, command: 0x16, sub: 0x43) }
+        _ = try? await executeCIV([0x1B, 0x00]) { Self.isSubcommandReply($0, command: 0x1B, sub: 0x00) }
     }
 
     private func configureModulationPathsOnConnect(config: RadioConnectionConfig) async throws {

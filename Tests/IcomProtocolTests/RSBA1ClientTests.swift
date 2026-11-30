@@ -664,6 +664,115 @@ struct RSBA1ClientTests {
 
         await client.disconnect()
     }
+
+    @Test("15. DSP levels, ATT, ANF, COMP, RF Gain, OVF, Split/Duplex/CTCSS, and Wake/Standby power with mod restore")
+    func dspLevelsAttSplitToneAndRemotePower() async throws {
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialDataMod: 1,
+            initialVoiceMod: 2,
+            startsPoweredOff: true
+        )
+        await radio.installHooks()
+
+        let store = makeTempStore()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: store,
+            timing: makeTiming()
+        )
+
+        // Wake from LAN standby (sends 18 01 before initial state queries)
+        try await client.wakeAndConnect(config: makeConfig(profile: .ic7300mk2))
+        #expect(await radio.isPoweredOn == true)
+
+        try await client.setAttenuator(true)
+        #expect(await radio.attenuatorByte == 0x20)
+        #expect((await client.currentState()).attenuatorEnabled == true)
+
+        try await client.setAutoNotch(true)
+        try await client.setCompressor(true)
+        #expect(await radio.autoNotch == true)
+        #expect(await radio.compressor == true)
+
+        try await client.setRFGainPercent(80)
+        try await client.setNoiseBlankerLevelPercent(40)
+        try await client.setNoiseReductionLevelPercent(60)
+        let afterLevels = await client.currentState()
+        #expect(afterLevels.rfGainPercent == 80)
+        #expect(afterLevels.noiseBlankerLevelPercent == 40)
+        #expect(afterLevels.noiseReductionLevelPercent == 60)
+
+        // OVF transceive frame updates ovfDetected
+        await radio.injectCIVTransceive([0x1A, 0x09, 0x01])
+        try await Task.sleep(for: .milliseconds(25))
+        #expect((await client.currentState()).ovfDetected == true)
+
+        // VFO B, DUP- offset, and TSQL 127.3 Hz
+        try await client.selectVFO(.vfoB)
+        try await client.setSplitDuplex(.dupMinus)
+        try await client.setRepeaterToneMode(.tsql)
+        try await client.setRepeaterToneTenthsHz(1273)
+        let repeaterState = await client.currentState()
+        #expect(repeaterState.activeVFO == .vfoB)
+        #expect(repeaterState.splitDuplexMode == .dupMinus)
+        #expect(repeaterState.repeaterToneMode == .tsql)
+        #expect(repeaterState.repeaterToneTenthsHz == 1273)
+        #expect(repeaterState.vfoSummaryBadge == "DUP− 127.3")
+
+        // Turning off DUP- sends 0F 10 (duplex off)
+        try await client.setSplitDuplex(.off)
+        let cmds = await radio.capturedCIVCommands
+        #expect(cmds.contains([0x0F, 0x10]))
+
+        // Standby power-off restores DATA_MOD=1 and DATA_OFF_MOD=2 BEFORE sending 18 00!
+        try await client.powerOffAndDisconnect()
+        #expect(await radio.isPoweredOn == false)
+        #expect(await radio.dataModValue == 1)
+        #expect(await radio.voiceModValue == 2)
+        #expect((try store.load()).isEmpty)
+    }
+
+    @Test("16. CI-V watchdog self-heals via rehandshake when radio drops CI-V UDP session and resets sequence")
+    func civWatchdogSelfHealsAfterStreamDrop() async throws {
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio.installHooks()
+
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(civWatchdogInterval: .milliseconds(35))
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+
+        // Simulate radio timing out civStream during an iOS notification/network pause
+        // so 0xC0 alone is ignored until 0x03 -> 0x04 -> 0x06 rehandshake runs and resets civSeq to 1.
+        await radio.simulateCIVSessionDrop()
+
+        var sawWatchdogStart = false
+        var sawRecovered = false
+        for await event in client.events {
+            if case .log(let msg) = event {
+                if msg.contains("CI-V watchdog: requesting data start") {
+                    sawWatchdogStart = true
+                }
+                if msg.contains("CI-V stream recovered.") {
+                    sawRecovered = true
+                    break
+                }
+            }
+        }
+        #expect(sawWatchdogStart == true)
+        #expect(sawRecovered == true)
+
+        // Verify CI-V commands work normally immediately after self-healing without reconnecting!
+        try await client.setFrequencyHz(21_300_000)
+        #expect(await radio.frequencyHz == 21_300_000)
+
+        await client.disconnect()
+    }
 }
 
 // MARK: - Simulated RS-BA1 Radio Harness
@@ -691,9 +800,22 @@ private actor SimulatedRSBA1Radio {
     var dataMode: Bool
     var filter: UInt8
     var rfPowerRaw: UInt8
+    var rfGainRaw: UInt8 = 255
+    var nbLevelRaw: UInt8 = 128
+    var nrLevelRaw: UInt8 = 128
     var preampRaw: UInt8
+    var attenuatorByte: UInt8 = 0x00
     var noiseBlanker: Bool
     var noiseReduction: Bool
+    var autoNotch: Bool = false
+    var compressor: Bool = false
+    var repeaterToneOn: Bool = false
+    var repeaterTSQLOn: Bool = false
+    var toneTenthsHz: UInt16 = 885
+    var splitDuplexByte: UInt8 = 0x00
+    var ovfByte: UInt8 = 0x00
+    var isPoweredOn: Bool
+    var civDroppedUntilRehandshake = false
     var isTransmitting = false
     var tunerState: UInt8 = 0
     var dataModValue: UInt8
@@ -736,7 +858,8 @@ private actor SimulatedRSBA1Radio {
         initialNoiseBlanker: Bool = false,
         initialNoiseReduction: Bool = false,
         initialDataMod: UInt8 = 0,
-        initialVoiceMod: UInt8 = 0
+        initialVoiceMod: UInt8 = 0,
+        startsPoweredOff: Bool = false
     ) {
         self.advertisedName = advertisedName
         self.advertisedCIVAddress = advertisedCIVAddress
@@ -757,11 +880,17 @@ private actor SimulatedRSBA1Radio {
         self.noiseReduction = initialNoiseReduction
         self.dataModValue = initialDataMod
         self.voiceModValue = initialVoiceMod
+        self.isPoweredOn = !startsPoweredOff
         self.socketQueue.enqueue([controlSocket, civSocket, audioSocket])
     }
 
     nonisolated func nextSocketSync() -> any UDPDatagramSocket {
         socketQueue.dequeue()
+    }
+
+    func simulateCIVSessionDrop() {
+        civDroppedUntilRehandshake = true
+        civSeq = 1
     }
 
     func installHooks() async {
@@ -919,6 +1048,7 @@ private actor SimulatedRSBA1Radio {
             return
         }
         if type == RSBA1Constants.pktTypeAreYouReady {
+            civDroppedUntilRehandshake = false
             await civSocket.injectIncoming(makeControl(type: RSBA1Constants.pktTypeAreYouReady, seq: 1, sent: civRemoteSID, rcvd: clientSID))
             return
         }
@@ -926,6 +1056,7 @@ private actor SimulatedRSBA1Radio {
             capturedCIVDisconnects += 1
             return
         }
+        guard !civDroppedUntilRehandshake else { return }
         guard type == RSBA1Constants.pktTypeData else { return }
 
         if pkt.count == RSBA1Constants.openCloseSize && pkt[0x10] == 0xC0 {
@@ -979,6 +1110,13 @@ private actor SimulatedRSBA1Radio {
 
     private func processCIVCommand(_ cmd: [UInt8]) -> [UInt8]? {
         guard !cmd.isEmpty else { return nil }
+        if cmd[0] == 0x18, cmd.count >= 2 {
+            isPoweredOn = cmd[1] != 0
+            return [0xFB]
+        }
+        guard isPoweredOn else {
+            return nil
+        }
         switch cmd[0] {
         case 0x03:
             return [0x03] + CIVCodec.encodeFrequencyHz(frequencyHz)
@@ -992,6 +1130,27 @@ private actor SimulatedRSBA1Radio {
         case 0x06 where cmd.count >= 2:
             modeCode = cmd[1]
             if cmd.count >= 3 { filter = cmd[2] }
+            return [0xFB]
+        case 0x07 where cmd.count >= 2:
+            return [0xFB]
+        case 0x0F where cmd.count == 1:
+            return [0x0F, splitDuplexByte]
+        case 0x0F where cmd.count >= 2:
+            splitDuplexByte = (cmd[1] == 0x10) ? 0x00 : cmd[1]
+            return [0xFB]
+        case 0x11 where cmd.count == 1:
+            return [0x11, attenuatorByte]
+        case 0x11 where cmd.count >= 2:
+            attenuatorByte = cmd[1]
+            return [0xFB]
+        case 0x1A where cmd.count == 2 && cmd[1] == 0x09:
+            return [0x1A, 0x09, ovfByte]
+        case 0x1B where cmd.count == 2 && (cmd[1] == 0x00 || cmd[1] == 0x01):
+            return [0x1B, cmd[1]] + CIVCodec.encodeCTCSSTenths(toneTenthsHz)
+        case 0x1B where cmd.count >= 5 && (cmd[1] == 0x00 || cmd[1] == 0x01):
+            if let decoded = CIVCodec.decodeCTCSSTenths(Data(cmd.dropFirst(2).prefix(3))) {
+                toneTenthsHz = decoded
+            }
             return [0xFB]
         case 0x1A where cmd.count == 2 && cmd[1] == 0x06:
             return [0x1A, 0x06, dataMode ? 0x01 : 0x00, dataMode ? filter : 0x00]
@@ -1024,6 +1183,27 @@ private actor SimulatedRSBA1Radio {
                 rfPowerRaw = raw
             }
             return [0xFB]
+        case 0x14 where cmd.count == 2 && cmd[1] == 0x02:
+            return [0x14, 0x02] + CIVCodec.encodeLevel0To255(rfGainRaw)
+        case 0x14 where cmd.count >= 4 && cmd[1] == 0x02:
+            if let raw = CIVCodec.decodeLevel0To255(Data(cmd.dropFirst(2).prefix(2))) {
+                rfGainRaw = raw
+            }
+            return [0xFB]
+        case 0x14 where cmd.count == 2 && cmd[1] == 0x06:
+            return [0x14, 0x06] + CIVCodec.encodeLevel0To255(nrLevelRaw)
+        case 0x14 where cmd.count >= 4 && cmd[1] == 0x06:
+            if let raw = CIVCodec.decodeLevel0To255(Data(cmd.dropFirst(2).prefix(2))) {
+                nrLevelRaw = raw
+            }
+            return [0xFB]
+        case 0x14 where cmd.count == 2 && cmd[1] == 0x12:
+            return [0x14, 0x12] + CIVCodec.encodeLevel0To255(nbLevelRaw)
+        case 0x14 where cmd.count >= 4 && cmd[1] == 0x12:
+            if let raw = CIVCodec.decodeLevel0To255(Data(cmd.dropFirst(2).prefix(2))) {
+                nbLevelRaw = raw
+            }
+            return [0xFB]
         case 0x16 where cmd.count == 2 && cmd[1] == 0x02:
             return [0x16, 0x02, preampRaw]
         case 0x16 where cmd.count >= 3 && cmd[1] == 0x02:
@@ -1038,6 +1218,26 @@ private actor SimulatedRSBA1Radio {
             return [0x16, 0x40, noiseReduction ? 0x01 : 0x00]
         case 0x16 where cmd.count >= 3 && cmd[1] == 0x40:
             noiseReduction = cmd[2] != 0
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x41:
+            return [0x16, 0x41, autoNotch ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x41:
+            autoNotch = cmd[2] != 0
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x42:
+            return [0x16, 0x42, repeaterToneOn ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x42:
+            repeaterToneOn = cmd[2] != 0
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x43:
+            return [0x16, 0x43, repeaterTSQLOn ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x43:
+            repeaterTSQLOn = cmd[2] != 0
+            return [0xFB]
+        case 0x16 where cmd.count == 2 && cmd[1] == 0x44:
+            return [0x16, 0x44, compressor ? 0x01 : 0x00]
+        case 0x16 where cmd.count >= 3 && cmd[1] == 0x44:
+            compressor = cmd[2] != 0
             return [0xFB]
         case 0x1A where cmd.count == 4 && cmd[1] == 0x05:
             let item = (UInt16(cmd[2]) << 8) | UInt16(cmd[3])

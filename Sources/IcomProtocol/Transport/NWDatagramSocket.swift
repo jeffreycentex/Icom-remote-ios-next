@@ -212,14 +212,19 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
             if let content, !content.isEmpty {
                 self.continuation.yield(content)
             }
-            if error != nil {
-                self.handleConnectionTermination()
+            let closed = self.lock.withLock { self._isClosed }
+            if closed {
                 return
             }
-            let closed = self.lock.withLock { self._isClosed }
-            if !closed {
-                self.scheduleReceive(on: nwConnection)
+            if let error {
+                // Only terminate on explicit cancellation; transient ICMP/network hiccups on UDP
+                // (e.g. during iOS notifications or Wi-Fi power-save) must not kill the receive loop.
+                if case .posix(let code) = error, code == .ECANCELED {
+                    self.handleConnectionTermination()
+                    return
+                }
             }
+            self.scheduleReceive(on: nwConnection)
         }
     }
 

@@ -31,6 +31,12 @@ final class AudioSessionController {
     private(set) var isPlaybackOnly: Bool = true
     private(set) var currentRouteDescription: String = "Speaker"
 
+    var isReceiveMuted: Bool = false {
+        didSet {
+            worker.setReceiveMuted(isReceiveMuted)
+        }
+    }
+
     var transmitGainDB: Double = 0.0 {
         didSet {
             let clamped = min(max(transmitGainDB, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -352,6 +358,7 @@ private final class AudioWorker: @unchecked Sendable {
     private let format48kMono: AVAudioFormat
     private let rxRing = SampleRing(capacity: 48_000)
     private let captureToken = Atomic<UInt64>(0)
+    private let receiveMutedFlag = Atomic<Bool>(false)
 
     private let frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation
     private let levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
@@ -395,6 +402,13 @@ private final class AudioWorker: @unchecked Sendable {
     func setTransmitGainDB(_ db: Double) {
         txLock.withLock {
             gain = TransmitAudioGain(decibels: db)
+        }
+    }
+
+    func setReceiveMuted(_ muted: Bool) {
+        receiveMutedFlag.store(muted, ordering: .releasing)
+        if muted {
+            rxRing.discardPending()
         }
     }
 
@@ -523,6 +537,7 @@ private final class AudioWorker: @unchecked Sendable {
     }
 
     func enqueueReceive(_ pcm48kMono16: Data) {
+        guard !receiveMutedFlag.load(ordering: .acquiring) else { return }
         let samples48k = PCM16Framer.decode(pcm48kMono16)
         guard !samples48k.isEmpty else { return }
 

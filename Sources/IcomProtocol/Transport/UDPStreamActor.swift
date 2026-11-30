@@ -204,6 +204,55 @@ public actor UDPStreamActor {
         self.remoteSID = remoteSID
     }
 
+    public func resetRxSequence() {
+        rxTracker.reset()
+    }
+
+    /// Re-runs the `0x03 -> 0x04 -> 0x06` stream handshake in-place on the already-connected UDP socket
+    /// to self-heal if the radio timed out this stream during a transient OS/network stall.
+    public func rehandshake() async throws {
+        guard !isStopped else {
+            throw RadioClientError.disconnected("\(config.kind.rawValue) stream is stopped")
+        }
+
+        let areYouThere = Self.makeControlPacket(
+            type: RSBA1Constants.pktTypeAreYouThere,
+            seq: 0,
+            sentID: localSID,
+            rcvdID: 0
+        )
+        let iAmHere = try await performHandshakeStep(
+            expectedType: RSBA1Constants.pktTypeIAmHere,
+            timeoutMessage: "\(config.kind.rawValue) stream did not answer Are You There",
+            packet: areYouThere
+        )
+        remoteSID = iAmHere.readU32BE(at: 8)
+
+        let areYouReady = Self.makeControlPacket(
+            type: RSBA1Constants.pktTypeAreYouReady,
+            seq: 1,
+            sentID: localSID,
+            rcvdID: remoteSID
+        )
+        let iAmReady = try await performHandshakeStep(
+            expectedType: RSBA1Constants.pktTypeAreYouReady,
+            timeoutMessage: "\(config.kind.rawValue) stream did not answer Are You Ready",
+            packet: areYouReady
+        )
+        let updatedRemoteSID = iAmReady.readU32BE(at: 8)
+        if updatedRemoteSID != 0 {
+            remoteSID = updatedRemoteSID
+        }
+
+        txHistory.clear()
+        rxTracker.reset()
+        sendSeq = 1
+        let now = ContinuousClock.now
+        lastReceivedAt = now
+        lastTrackedSendAt = now
+        lastNonIdleActivityAt = now
+    }
+
     public func sendTracked(_ packet: Data) async throws {
         guard !isStopped else {
             throw RadioClientError.disconnected("\(config.kind.rawValue) stream is stopped")
