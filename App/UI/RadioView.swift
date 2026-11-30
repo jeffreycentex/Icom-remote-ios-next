@@ -22,46 +22,50 @@ struct RadioView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 600
+            let wide = geometry.size.width >= 600 || geometry.size.width > geometry.size.height
             NavigationStack {
                 Group {
                     if wide {
-                        HStack(alignment: .top, spacing: 16) {
-                            ScrollView {
-                                VStack(spacing: 14) {
-                                    statusCard
-                                    frequencyAndModeCard
-                                    rfPowerCard
-                                }
-                                .padding(.vertical, 12)
-                            }
-                            .frame(maxWidth: .infinity)
+                        VStack(spacing: 8) {
+                            wideHeaderBar
 
-                            ScrollView {
-                                VStack(spacing: 14) {
-                                    metersCard
-                                    transmitCard
-                                    quickTuneAndLogCard
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(spacing: 8) {
+                                    frequencyAndModeCard(compact: true)
+                                    rfPowerCard(compact: true)
+                                    transmitCard(compact: true)
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(.vertical, 12)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                                VStack(spacing: 8) {
+                                    metersCard(compact: true)
+                                    quickTuneAndLogCard(compact: true)
+                                    if selectedTab == .quickTune {
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                             }
-                            .frame(maxWidth: .infinity)
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 4)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     } else {
                         VStack(spacing: 0) {
                             ScrollView {
                                 VStack(spacing: 12) {
                                     statusCard
-                                    frequencyAndModeCard
-                                    metersCard
-                                    rfPowerCard
-                                    quickTuneAndLogCard
+                                    frequencyAndModeCard(compact: false)
+                                    metersCard(compact: false)
+                                    rfPowerCard(compact: false)
+                                    quickTuneAndLogCard(compact: false)
                                 }
                                 .padding(12)
                             }
                             Divider()
-                            transmitCard
+                            transmitCard(compact: false)
                                 .padding(12)
                                 .background(.bar)
                         }
@@ -69,6 +73,7 @@ struct RadioView: View {
                 }
                 .navigationTitle(headerTitle)
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbar(wide ? .hidden : .visible, for: .navigationBar)
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         recordingToolbarButton
@@ -76,13 +81,7 @@ struct RadioView: View {
                             model.disarmForUIInteraction(reason: "Audio route picker opened")
                         }
                         .frame(width: 28, height: 28)
-                        Button {
-                            model.disarmForUIInteraction(reason: "Settings opened")
-                            showingSettings = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                        }
-                        .accessibilityLabel("Connection Settings")
+                        settingsToolbarButton
                     }
                     ToolbarItemGroup(placement: .keyboard) {
                         if frequencyFocused {
@@ -146,6 +145,78 @@ struct RadioView: View {
         .accessibilityLabel(model.recording.isRecording ? "Recording active" : "Recording")
     }
 
+    private var settingsToolbarButton: some View {
+        Button {
+            model.disarmForUIInteraction(reason: "Settings opened")
+            showingSettings = true
+        } label: {
+            Image(systemName: "gearshape")
+        }
+        .accessibilityLabel("Connection Settings")
+    }
+
+    private var connectToggleButton: some View {
+        Button(model.state.phase.hasOpenSession ? "Disconnect" : "Connect") {
+            Task {
+                if model.state.phase.hasOpenSession || model.state.phase == .connecting {
+                    await model.disconnect()
+                } else if model.savedConnection.host.isEmpty {
+                    model.disarmForUIInteraction(reason: "Settings opened")
+                    showingSettings = true
+                } else {
+                    await model.connect()
+                }
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .tint(model.state.phase.hasOpenSession ? .secondary : .accentColor)
+    }
+
+    private var wideHeaderBar: some View {
+        HStack(spacing: 10) {
+            Text(headerTitle)
+                .font(.subheadline.weight(.bold))
+                .lineLimit(1)
+
+            Divider()
+                .frame(height: 16)
+
+            Circle()
+                .fill(phaseColor)
+                .frame(width: 9, height: 9)
+
+            Text(model.activeErrorBanner ?? model.state.statusMessage)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(model.activeErrorBanner != nil ? .red : .primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if model.state.phase.hasOpenSession {
+                Text("\(model.state.rttMilliseconds) ms")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            connectToggleButton
+
+            recordingToolbarButton
+                .buttonStyle(.borderless)
+
+            AudioOutputPicker {
+                model.disarmForUIInteraction(reason: "Audio route picker opened")
+            }
+            .frame(width: 24, height: 24)
+
+            settingsToolbarButton
+                .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -163,21 +234,7 @@ struct RadioView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Button(model.state.phase.hasOpenSession ? "Disconnect" : "Connect") {
-                    Task {
-                        if model.state.phase.hasOpenSession || model.state.phase == .connecting {
-                            await model.disconnect()
-                        } else if model.savedConnection.host.isEmpty {
-                            model.disarmForUIInteraction(reason: "Settings opened")
-                            showingSettings = true
-                        } else {
-                            await model.connect()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(model.state.phase.hasOpenSession ? .secondary : .accentColor)
+                connectToggleButton
             }
 
             if let error = model.activeErrorBanner {
@@ -190,41 +247,50 @@ struct RadioView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var frequencyAndModeCard: some View {
+    private func frequencyAndModeCard(compact: Bool) -> some View {
         let enabled = model.state.phase.hasOpenSession
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let supportsP2 = model.savedConnection.profile.supportsPreamp2(atFrequencyHz: model.state.frequencyHz)
+        let preampActive = model.state.preamp != .off
+
+        return VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(model.state.frequencyHz > 0 ? FrequencyInput.kilohertz(model.state.frequencyHz) : "—")
-                    .font(.system(size: 30, weight: .bold, design: .monospaced))
+                    .font(.system(size: compact ? 25 : 30, weight: .bold, design: .monospaced))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Text("kHz")
-                    .font(.headline)
+                    .font(compact ? .subheadline : .headline)
                     .foregroundStyle(.secondary)
-                Spacer()
+                if let unsupported = model.state.unsupportedModeCode {
+                    Text(RadioMode.displayName(forCIVCode: unsupported))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                Spacer(minLength: 4)
                 TextField("kHz", text: $frequencyText)
                     .keyboardType(.decimalPad)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 118)
+                    .controlSize(compact ? .small : .regular)
+                    .frame(width: compact ? 104 : 118)
                     .focused($frequencyFocused)
                     .disabled(!enabled)
                     .onSubmit { applyFrequencyInput() }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(RadioMode.allCases, id: \.self) { mode in
                     let selected = model.state.unsupportedModeCode == nil && model.state.mode == mode
                     Button(mode.rawValue.uppercased()) {
                         Task { await model.setOperatingMode(mode, dataMode: model.state.dataMode, filter: model.state.filter) }
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .controlSize(compact ? .mini : .small)
                     .tint(selected ? .accentColor : .secondary.opacity(0.25))
                     .foregroundStyle(selected ? .white : .primary)
                     .disabled(!enabled)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button("DATA") {
                     Task {
@@ -236,49 +302,42 @@ struct RadioView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
                 .tint(model.state.dataMode ? .orange : .secondary.opacity(0.25))
                 .foregroundStyle(model.state.dataMode ? .white : .primary)
                 .disabled(!enabled)
             }
 
-            HStack(spacing: 8) {
-                Text("Filter")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                ForEach(1...3, id: \.self) { filter in
-                    Button("FIL\(filter)") {
-                        Task {
-                            await model.setOperatingMode(model.state.mode, dataMode: model.state.dataMode, filter: filter)
-                        }
+            if !compact {
+                HStack(spacing: 8) {
+                    Text("Filter")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(1...3, id: \.self) { filter in
+                        filterButton(filter)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .tint(model.state.filter == filter ? .accentColor : .secondary)
-                    .disabled(!enabled)
+                    Spacer()
                 }
-                Spacer()
-                if let unsupported = model.state.unsupportedModeCode {
-                    Text(RadioMode.displayName(forCIVCode: unsupported))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.orange)
-                }
+                Divider()
             }
 
-            Divider()
+            HStack(spacing: 6) {
+                if compact {
+                    ForEach(1...3, id: \.self) { filter in
+                        filterButton(filter)
+                    }
+                    Spacer(minLength: 4)
+                } else {
+                    Text("Front End")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
 
-            HStack(spacing: 8) {
-                Text("Front End")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                let preampActive = model.state.preamp != .off
-                let supportsP2 = model.savedConnection.profile.supportsPreamp2(atFrequencyHz: model.state.frequencyHz)
                 Button(model.state.preamp.shortLabel) {
                     Task { await model.cyclePreamp() }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
                 .tint(preampActive ? .indigo : .secondary.opacity(0.25))
                 .foregroundStyle(preampActive ? .white : .primary)
                 .disabled(!enabled)
@@ -296,7 +355,7 @@ struct RadioView: View {
                     Task { await model.toggleNoiseBlanker() }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
                 .tint(model.state.noiseBlankerEnabled ? .teal : .secondary.opacity(0.25))
                 .foregroundStyle(model.state.noiseBlankerEnabled ? .white : .primary)
                 .disabled(!enabled)
@@ -307,21 +366,35 @@ struct RadioView: View {
                     Task { await model.toggleNoiseReduction() }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
                 .tint(model.state.noiseReductionEnabled ? .cyan : .secondary.opacity(0.25))
                 .foregroundStyle(model.state.noiseReductionEnabled ? .white : .primary)
                 .disabled(!enabled)
                 .accessibilityLabel("Noise Reduction")
                 .accessibilityValue(model.state.noiseReductionEnabled ? "On" : "Off")
 
-                Spacer()
+                if !compact {
+                    Spacer()
+                }
             }
         }
-        .padding(12)
+        .padding(compact ? 10 : 12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var rfPowerCard: some View {
+    private func filterButton(_ filter: Int) -> some View {
+        Button("FIL\(filter)") {
+            Task {
+                await model.setOperatingMode(model.state.mode, dataMode: model.state.dataMode, filter: filter)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .tint(model.state.filter == filter ? .accentColor : .secondary)
+        .disabled(!model.state.phase.hasOpenSession)
+    }
+
+    private func rfPowerCard(compact: Bool) -> some View {
         let profile = model.savedConnection.profile
         let maxW = PowerReadout.maximumWatts(
             profile: profile,
@@ -329,30 +402,53 @@ struct RadioView: View {
             source: model.ic705PowerSource
         )
         let watts = PowerReadout.watts(percent: sliderPowerPercent, maximum: maxW)
+        let summary = "\(Int(sliderPowerPercent.rounded()))% · \(PowerReadout.text(watts))"
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("RF Power")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text("\(Int(sliderPowerPercent.rounded()))% · \(PowerReadout.text(watts))")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Slider(value: $sliderPowerPercent, in: 0...100, step: 1) { editing in
-                isDraggingPower = editing
-                if !editing {
-                    Task { await model.setRFPowerPercent(Int(sliderPowerPercent.rounded())) }
+        return Group {
+            if compact {
+                HStack(spacing: 8) {
+                    Text("Power")
+                        .font(.caption.weight(.semibold))
+                    Slider(value: $sliderPowerPercent, in: 0...100, step: 1) { editing in
+                        isDraggingPower = editing
+                        if !editing {
+                            Task { await model.setRFPowerPercent(Int(sliderPowerPercent.rounded())) }
+                        }
+                    }
+                    .disabled(!model.state.phase.hasOpenSession)
+                    Text(summary)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 78, alignment: .trailing)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("RF Power")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(summary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $sliderPowerPercent, in: 0...100, step: 1) { editing in
+                        isDraggingPower = editing
+                        if !editing {
+                            Task { await model.setRFPowerPercent(Int(sliderPowerPercent.rounded())) }
+                        }
+                    }
+                    .disabled(!model.state.phase.hasOpenSession)
+                }
+                .padding(12)
             }
-            .disabled(!model.state.phase.hasOpenSession)
         }
-        .padding(12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var metersCard: some View {
-        VStack(spacing: 8) {
+    private func metersCard(compact: Bool) -> some View {
+        VStack(spacing: compact ? 6 : 8) {
             MeterBarRow(
                 title: "Signal",
                 valueText: MeterReadout.signal(model.state.sMeterRaw),
@@ -376,12 +472,16 @@ struct RadioView: View {
                 tint: swrFrac > 0.5 ? .red : .orange
             )
         }
-        .padding(12)
+        .padding(compact ? 10 : 12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var quickTuneAndLogCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func quickTuneAndLogCard(compact: Bool) -> some View {
+        let gridColumns = compact
+            ? Array(repeating: GridItem(.flexible(), spacing: 6), count: 5)
+            : [GridItem(.adaptive(minimum: 84), spacing: 8)]
+
+        return VStack(alignment: .leading, spacing: compact ? 8 : 10) {
             HStack {
                 Picker("Panel", selection: $selectedTab) {
                     Text("Quick Tune").tag(DashboardTab.quickTune)
@@ -389,6 +489,7 @@ struct RadioView: View {
                         .tag(DashboardTab.log)
                 }
                 .pickerStyle(.segmented)
+                .controlSize(compact ? .small : .regular)
 
                 if selectedTab == .log && !model.logExportText.isEmpty {
                     ShareLink(item: model.logExportText) {
@@ -399,26 +500,29 @@ struct RadioView: View {
             }
 
             if selectedTab == .quickTune {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: gridColumns, spacing: compact ? 6 : 8) {
                     ForEach(model.quickSets) { item in
                         Button {
                             if let hz = FrequencyInput.hertz(fromKHz: item.frequencyKHz) {
                                 Task { await model.setFrequencyHz(hz) }
                             }
                         } label: {
-                            VStack(spacing: 2) {
+                            VStack(spacing: 1) {
                                 Text(item.label)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
                                 Text(item.frequencyKHz)
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, compact ? 4 : 6)
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(compact ? .small : .regular)
                         .disabled(!model.state.phase.hasOpenSession)
                         .contextMenu {
                             Button("Edit Preset") { editingQuickSet = item }
@@ -432,56 +536,72 @@ struct RadioView: View {
                         }
                     }
                 }
+            } else if compact {
+                ScrollView {
+                    logEntriesContent
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
             } else {
-                if model.logEntries.isEmpty {
-                    Text("No session events yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 8)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(model.logEntries.reversed()) { entry in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text(entry.timestamp, style: .time)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                Text(entry.message)
-                                    .font(.caption)
-                                    .foregroundStyle(entry.isError ? .red : .primary)
-                            }
-                        }
+                logEntriesContent
+            }
+        }
+        .padding(compact ? 10 : 12)
+        .frame(maxHeight: compact && selectedTab == .log ? .infinity : nil, alignment: .top)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var logEntriesContent: some View {
+        if model.logEntries.isEmpty {
+            Text("No session events yet.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(model.logEntries.reversed()) { entry in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(entry.timestamp, style: .time)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Text(entry.message)
+                            .font(.caption)
+                            .foregroundStyle(entry.isError ? .red : .primary)
                     }
                 }
             }
         }
-        .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var transmitCard: some View {
-        VStack(spacing: 10) {
-            HStack {
+    private func transmitCard(compact: Bool) -> some View {
+        let buttonHeight: CGFloat = compact ? 44 : 52
+
+        return VStack(spacing: compact ? 6 : 10) {
+            HStack(spacing: 8) {
                 Toggle("Arm voice", isOn: Binding(
                     get: { model.isArmed },
                     set: { armed in
                         Task { await model.setArmed(armed) }
                     }
                 ))
-                .font(.subheadline.weight(.semibold))
+                .font((compact ? Font.caption : Font.subheadline).weight(.semibold))
+                .controlSize(compact ? .small : .regular)
                 .disabled(!model.canArmVoice && !model.isArmed)
 
                 if model.state.isTransmitting {
                     Text("\(model.txRemainingSeconds)s")
-                        .font(.subheadline.monospacedDigit().weight(.bold))
+                        .font((compact ? Font.caption : Font.subheadline).monospacedDigit().weight(.bold))
                         .foregroundStyle(.red)
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 HoldPTTButton(
                     isTransmitting: model.state.isTransmitting,
                     isArmed: model.isArmed,
                     enabled: model.isArmed && model.canArmVoice,
+                    minHeight: buttonHeight,
                     onStart: {
                         guard !isHoldingPTT else { return }
                         isHoldingPTT = true
@@ -500,37 +620,39 @@ struct RadioView: View {
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: "exclamationmark.octagon.fill")
-                            .font(.title3)
+                            .font(compact ? .body : .title3)
                         Text("STOP")
                             .font(.caption2.weight(.bold))
                     }
-                    .frame(width: 64, height: 52)
+                    .frame(width: compact ? 58 : 64, height: buttonHeight)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
                 .accessibilityLabel("Emergency Stop")
             }
 
-            HStack(spacing: 8) {
-                tuneButton(title: "Low Power", kind: .lowPower)
+            HStack(spacing: 6) {
+                tuneButton(title: "Low Power", kind: .lowPower, compact: compact)
                 if model.savedConnection.profile.supportsToneTuning {
-                    tuneButton(title: "Powered", kind: .powered)
+                    tuneButton(title: "Powered", kind: .powered, compact: compact)
                 }
-                tuneButton(title: "Auto Tune", kind: .auto)
+                tuneButton(title: "Auto Tune", kind: .auto, compact: compact)
             }
 
             if let hint = model.pttAvailabilityHint {
                 Text(hint)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(12)
+        .padding(compact ? 10 : 12)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func tuneButton(title: String, kind: TuneKind) -> some View {
+    private func tuneButton(title: String, kind: TuneKind, compact: Bool) -> some View {
         Button(model.state.isTuning ? "Cancel" : title) {
             Task {
                 if model.state.isTuning {
@@ -541,7 +663,7 @@ struct RadioView: View {
             }
         }
         .buttonStyle(.bordered)
-        .controlSize(.small)
+        .controlSize(compact ? .mini : .small)
         .frame(maxWidth: .infinity)
         .disabled(!model.state.phase.hasOpenSession || model.state.isTransmitting)
     }
@@ -567,6 +689,7 @@ private struct HoldPTTButton: View {
     let isTransmitting: Bool
     let isArmed: Bool
     let enabled: Bool
+    let minHeight: CGFloat
     let onStart: () -> Void
     let onStop: () -> Void
 
@@ -576,7 +699,7 @@ private struct HoldPTTButton: View {
         Text(isTransmitting ? "Transmitting…" : (isArmed ? "Hold to Talk" : "PTT Locked"))
             .font(.headline)
             .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, minHeight: 52)
+            .frame(maxWidth: .infinity, minHeight: minHeight)
             .background(buttonColor, in: RoundedRectangle(cornerRadius: 12))
             .opacity(enabled || isTransmitting ? 1.0 : 0.45)
             .contentShape(Rectangle())
