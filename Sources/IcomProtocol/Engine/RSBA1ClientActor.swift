@@ -64,6 +64,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private var encodedUsername = Data()
     private var managesDataModPref = true
     private var managesVoiceModPref = true
+    private var dataModRestoreTargetPref: UInt8?
+    private var voiceModRestoreTargetPref: UInt8?
 
     private var controlStream: UDPStreamActor?
     private var civStream: UDPStreamActor?
@@ -676,6 +678,22 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         refreshModRestorePending(config: config)
         disarmIfVoicePathInvalid()
         publishState()
+    }
+
+    public func setModulationRestoreTarget(_ path: ModulationPath, source: UInt8?) async {
+        let sanitized: UInt8? = (source == 0) ? nil : source
+        switch path {
+        case .data: dataModRestoreTargetPref = sanitized
+        case .voice: voiceModRestoreTargetPref = sanitized
+        }
+        guard let config = activeConfig, state.phase.hasOpenSession else { return }
+        let enabled = (path == .data) ? state.managesDataMod : state.managesVoiceMod
+        if enabled {
+            let target = Self.safeRestoreModValue(sanitized, profile: config.profile)
+            try? restoreStore.record(target, for: Self.modJournalKey(path, config: config))
+            refreshModRestorePending(config: config)
+            publishState()
+        }
     }
 
     // MARK: - PTT Unlock Gate & TX Audio
@@ -1614,6 +1632,13 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         }
     }
 
+    private static func safeRestoreModValue(_ candidate: UInt8?, profile: RadioProfile) -> UInt8 {
+        guard let candidate, candidate != 0, candidate != profile.lanModValue else {
+            return profile.micUSBModValue
+        }
+        return candidate
+    }
+
     private func syncModulationPath(
         _ path: ModulationPath,
         enabled: Bool,
@@ -1632,10 +1657,12 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         updateModSource(path, value: current)
 
         if enabled {
+            let explicitPref = (path == .data) ? dataModRestoreTargetPref : voiceModRestoreTargetPref
+            let restoreTarget = Self.safeRestoreModValue(explicitPref ?? pending ?? current, profile: config.profile)
+            if pending != restoreTarget {
+                try restoreStore.record(restoreTarget, for: key)
+            }
             if current != config.profile.lanModValue {
-                if let toSave = pending ?? current {
-                    try restoreStore.record(toSave, for: key)
-                }
                 let lanBCD = CIVCodec.bcdByte(Int(config.profile.lanModValue))
                 _ = try await executeCIV([0x1A, 0x05, hi, lo, lanBCD]) { frame in
                     frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
@@ -1645,9 +1672,11 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 }
                 updateModSource(path, value: Self.decodeMenuValue(confirmReply))
             }
-        } else if let original = pending {
-            let origBCD = CIVCodec.bcdByte(Int(original))
-            _ = try await executeCIV([0x1A, 0x05, hi, lo, origBCD]) { frame in
+        } else if pending != nil || current == config.profile.lanModValue {
+            let explicitPref = (path == .data) ? dataModRestoreTargetPref : voiceModRestoreTargetPref
+            let restoreTarget = Self.safeRestoreModValue(explicitPref ?? pending, profile: config.profile)
+            let targetBCD = CIVCodec.bcdByte(Int(restoreTarget))
+            _ = try await executeCIV([0x1A, 0x05, hi, lo, targetBCD]) { frame in
                 frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
             }
             let confirmReply = try await executeCIV([0x1A, 0x05, hi, lo]) { frame in
@@ -1661,14 +1690,23 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private func restoreModulationPathsOnDisconnect(config: RadioConnectionConfig) async {
         for path in ModulationPath.allCases {
             let key = Self.modJournalKey(path, config: config)
-            guard let original = try? restoreStore.originalUInt8(for: key) else { continue }
+            let pending = try? restoreStore.originalUInt8(for: key)
+            let managesPath = (path == .data) ? state.managesDataMod : state.managesVoiceMod
+            let currentSource = (path == .data) ? state.dataModSource : state.voiceModSource
+            guard pending != nil || managesPath || currentSource == config.profile.lanModValue else {
+                continue
+            }
+
+            let explicitPref = (path == .data) ? dataModRestoreTargetPref : voiceModRestoreTargetPref
+            let target = Self.safeRestoreModValue(explicitPref ?? pending, profile: config.profile)
             let menuItem = path.menuItem(for: config.profile)
             let hi = UInt8((menuItem >> 8) & 0xFF)
             let lo = UInt8(menuItem & 0xFF)
-            let origBCD = CIVCodec.bcdByte(Int(original))
-            if (try? await executeCIV([0x1A, 0x05, hi, lo, origBCD]) { frame in
+            let targetBCD = CIVCodec.bcdByte(Int(target))
+            if (try? await executeCIV([0x1A, 0x05, hi, lo, targetBCD]) { frame in
                 frame.isAck || Self.isMenuReply(frame, hi: hi, lo: lo)
             }) != nil {
+                updateModSource(path, value: target)
                 try? restoreStore.record(nil, for: key)
             }
         }

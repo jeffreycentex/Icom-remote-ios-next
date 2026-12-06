@@ -45,6 +45,7 @@ struct RadioView: View {
     @State private var sliderNRLevelPercent: Double = 50
     @State private var isDraggingNRLevel = false
     @State private var isHoldingPTT = false
+    @State private var viewportSize: CGSize = .zero
 
     private func resolveLayout(for size: CGSize) -> ScreenLayout {
         if size.width >= 600 && size.height >= 500 && size.width >= size.height {
@@ -57,104 +58,113 @@ struct RadioView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let layout = resolveLayout(for: geometry.size)
-            let isUnfoldedLandscape: Bool = {
-                if case .unfoldedLandscape = layout { return true }
-                return false
-            }()
+        let layout = resolveLayout(for: viewportSize)
+        let isUnfoldedLandscape: Bool = {
+            if case .unfoldedLandscape = layout { return true }
+            return false
+        }()
 
-            NavigationStack {
-                Group {
-                    switch layout {
-                    case .unfoldedLandscape(let dualSliders):
-                        VStack(spacing: 10) {
-                            wideHeaderBar
+        NavigationStack {
+            Group {
+                switch layout {
+                case .unfoldedLandscape(let dualSliders):
+                    VStack(spacing: 10) {
+                        wideHeaderBar
 
-                            HStack(alignment: .top, spacing: 14) {
-                                VStack(spacing: 10) {
-                                    frequencyAndModeCard(unfoldedLandscape: true)
-                                    rfPowerAndGainCard(singleRowToggle: !dualSliders)
-                                    transmitCard(compact: true)
+                        HStack(alignment: .top, spacing: 14) {
+                            VStack(spacing: 10) {
+                                frequencyAndModeCard(unfoldedLandscape: true)
+                                rfPowerAndGainCard(singleRowToggle: !dualSliders)
+                                transmitCard(compact: true)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                            VStack(spacing: 10) {
+                                metersCard(compact: false)
+                                quickTuneAndLogCard(unfoldedLandscape: true)
+                                if selectedTab == .quickTune {
                                     Spacer(minLength: 0)
                                 }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-
-                                VStack(spacing: 10) {
-                                    metersCard(compact: false)
-                                    quickTuneAndLogCard(unfoldedLandscape: true)
-                                    if selectedTab == .quickTune {
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                             }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                        .padding(.bottom, 6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                    case .outerLandscape, .portrait:
-                        let isOuterLandscape = (layout == .outerLandscape)
-                        VStack(spacing: 0) {
-                            ScrollView {
-                                VStack(spacing: 12) {
-                                    statusCard
-                                    frequencyAndModeCard(unfoldedLandscape: false)
-                                    metersCard(compact: isOuterLandscape)
-                                    rfPowerAndGainCard(singleRowToggle: false)
-                                    quickTuneAndLogCard(unfoldedLandscape: false)
-                                }
+                case .outerLandscape, .portrait:
+                    let isOuterLandscape = (layout == .outerLandscape)
+                    VStack(spacing: 0) {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                statusCard
+                                frequencyAndModeCard(unfoldedLandscape: false)
+                                metersCard(compact: isOuterLandscape)
+                                rfPowerAndGainCard(singleRowToggle: false)
+                                quickTuneAndLogCard(unfoldedLandscape: false)
+                            }
+                            .padding(12)
+                        }
+                        Divider()
+                        if isOuterLandscape {
+                            outerLandscapeTransmitBar
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.bar)
+                        } else {
+                            transmitCard(compact: false)
                                 .padding(12)
-                            }
-                            Divider()
-                            if isOuterLandscape {
-                                outerLandscapeTransmitBar
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(.bar)
-                            } else {
-                                transmitCard(compact: false)
-                                    .padding(12)
-                                    .background(.bar)
-                            }
+                                .background(.bar)
                         }
                     }
-                }
-                .navigationTitle(headerTitle)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar(isUnfoldedLandscape ? .hidden : .visible, for: .navigationBar)
-                .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        radioSwitcherMenu
-                    }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        muteToolbarButton
-                        recordingToolbarButton
-                        AudioOutputPicker {
-                            model.disarmForUIInteraction(reason: "Audio route picker opened")
-                        }
-                        .frame(width: 28, height: 28)
-                        settingsToolbarButton
-                    }
-                    ToolbarItemGroup(placement: .keyboard) {
-                        if frequencyFocused {
-                            Spacer()
-                            Button("Set frequency") {
-                                applyFrequencyInput()
-                            }
-                            .fontWeight(.semibold)
-                            Button("Done") {
-                                frequencyFocused = false
-                            }
-                        }
-                    }
-                }
-                .onChange(of: layout) { _, _ in
-                    model.disarmForUIInteraction(reason: "Screen layout changed")
                 }
             }
+            .navigationTitle(headerTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(isUnfoldedLandscape ? .hidden : .visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    radioSwitcherMenu
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    muteToolbarButton
+                    recordingToolbarButton
+                    AudioOutputPicker {
+                        model.disarmForUIInteraction(reason: "Audio route picker opened")
+                    }
+                    .frame(width: 28, height: 28)
+                    settingsToolbarButton
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    if frequencyFocused {
+                        Spacer()
+                        Button("Set frequency") {
+                            applyFrequencyInput()
+                        }
+                        .fontWeight(.semibold)
+                        Button("Done") {
+                            frequencyFocused = false
+                        }
+                    }
+                }
+            }
+            .onChange(of: layout) { _, _ in
+                model.disarmForUIInteraction(reason: "Screen layout changed")
+            }
+        }
+        .background {
+            // Measure viewport ignoring the software keyboard so opening the keypad never flips layouts.
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { viewportSize = proxy.size }
+                    .onChange(of: proxy.size) { _, newSize in
+                        viewportSize = newSize
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
         }
         .onAppear {
             sliderPowerPercent = Double(model.state.rfPowerPercent)
@@ -199,6 +209,10 @@ struct RadioView: View {
         }
         .sheet(isPresented: $showingRecording) {
             RecordingDetailsView(model: model)
+        }
+        .sheet(isPresented: $showingVFOPopover) {
+            VFOSplitToneSheet(model: model)
+                .presentationDetents([.medium, .large])
         }
         .sheet(item: $editingQuickSet) { item in
             QuickSetEditorSheet(item: item) { updated in
@@ -440,14 +454,25 @@ struct RadioView: View {
 
                 Spacer(minLength: 8)
 
-                TextField("Set kHz", text: $frequencyText)
-                    .keyboardType(.decimalPad)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .frame(width: 108)
-                    .focused($frequencyFocused)
-                    .disabled(!enabled)
-                    .onSubmit { applyFrequencyInput() }
+                HStack(spacing: 4) {
+                    TextField("Set kHz", text: $frequencyText)
+                        .keyboardType(.decimalPad)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .frame(width: frequencyFocused ? 86 : 108)
+                        .focused($frequencyFocused)
+                        .disabled(!enabled)
+                        .onSubmit { applyFrequencyInput() }
+
+                    if frequencyFocused {
+                        Button("Set") {
+                            applyFrequencyInput()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(FrequencyInput.hertz(fromKHz: frequencyText) == nil)
+                    }
+                }
             }
 
             // Row 2: Tactile Step Tuning (-  [ 1 kHz ]  +) + VFO / Split / Repeater Button
@@ -525,10 +550,6 @@ struct RadioView: View {
                 .foregroundStyle(model.state.hasNonDefaultVFOSplitOrTone ? .white : .primary)
                 .disabled(!enabled)
                 .accessibilityLabel("VFO, Split, and Repeater")
-                .popover(isPresented: $showingVFOPopover, arrowEdge: .bottom) {
-                    VFOSplitTonePopover(model: model)
-                        .presentationCompactAdaptation(.popover)
-                }
             }
 
             // Row 3: Operating Modes (LSB / USB / AM / FM) + DATA
@@ -1196,82 +1217,69 @@ private struct LevelSliderPopover: View {
     }
 }
 
-private struct VFOSplitTonePopover: View {
+private struct VFOSplitToneSheet: View {
     @Bindable var model: RadioAppModel
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("VFO, Split & Repeater")
-                .font(.subheadline.weight(.semibold))
+        NavigationStack {
+            Form {
+                Section("VFO") {
+                    HStack(spacing: 8) {
+                        ForEach(VFOSlot.allCases, id: \.self) { slot in
+                            let selected = model.state.activeVFO == slot
+                            Button(slot.label) {
+                                Task { await model.selectVFO(slot) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .tint(selected ? .accentColor : .secondary.opacity(0.25))
+                            .foregroundStyle(selected ? .white : .primary)
+                        }
 
-            HStack(spacing: 8) {
-                ForEach(VFOSlot.allCases, id: \.self) { slot in
-                    let selected = model.state.activeVFO == slot
-                    Button(slot.label) {
-                        Task { await model.selectVFO(slot) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(selected ? .accentColor : .secondary.opacity(0.25))
-                    .foregroundStyle(selected ? .white : .primary)
-                }
+                        Spacer()
 
-                Button("A = B") {
-                    Task { await model.equalizeVFOs() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                        Button("A = B") {
+                            Task { await model.equalizeVFOs() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                Button("A ↔ B") {
-                    Task { await model.swapVFOs() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Split / Duplex Offset")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Picker("Split / Duplex", selection: Binding(
-                    get: { model.state.splitDuplexMode },
-                    set: { mode in
-                        Task { await model.setSplitDuplex(mode) }
-                    }
-                )) {
-                    ForEach(SplitDuplexMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
+                        Button("A ↔ B") {
+                            Task { await model.swapVFOs() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
-                .pickerStyle(.segmented)
-            }
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("FM Repeater CTCSS Tone")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Picker("Tone Mode", selection: Binding(
-                    get: { model.state.repeaterToneMode },
-                    set: { toneMode in
-                        Task { await model.setRepeaterToneMode(toneMode) }
+                Section("Split / Duplex Offset") {
+                    Picker("Split / Duplex", selection: Binding(
+                        get: { model.state.splitDuplexMode },
+                        set: { mode in
+                            Task { await model.setSplitDuplex(mode) }
+                        }
+                    )) {
+                        ForEach(SplitDuplexMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
-                )) {
-                    ForEach(RepeaterToneMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
-                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
-                HStack {
-                    Text("CTCSS Frequency")
-                        .font(.caption)
-                    Spacer()
+                Section("FM Repeater CTCSS Tone") {
+                    Picker("Tone Mode", selection: Binding(
+                        get: { model.state.repeaterToneMode },
+                        set: { toneMode in
+                            Task { await model.setRepeaterToneMode(toneMode) }
+                        }
+                    )) {
+                        ForEach(RepeaterToneMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
                     Picker("CTCSS Frequency", selection: Binding(
                         get: { model.state.repeaterToneTenthsHz },
                         set: { tenths in
@@ -1285,9 +1293,14 @@ private struct VFOSplitTonePopover: View {
                     .pickerStyle(.menu)
                 }
             }
+            .navigationTitle("VFO, Split & Repeater")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
-        .padding(16)
-        .frame(width: 310)
     }
 }
 

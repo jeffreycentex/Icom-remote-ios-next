@@ -125,23 +125,70 @@ struct ConnectionStore: Sendable {
             return SavedConnectionCatalog()
         }
 
-        if let catalog = try? JSONDecoder().decode(SavedConnectionCatalog.self, from: data) {
+        if var catalog = try? JSONDecoder().decode(SavedConnectionCatalog.self, from: data) {
+            let deduped = Self.deduplicated(catalog.profiles, preferredActiveID: catalog.activeProfileID)
+            let changed = deduped.profiles.count != catalog.profiles.count
+                || deduped.activeProfileID != catalog.activeProfileID
+            catalog.profiles = deduped.profiles
+            catalog.activeProfileID = deduped.activeProfileID
+            if changed {
+                try? saveCatalog(catalog)
+            }
             return catalog
         }
 
         if let legacy = try? JSONDecoder().decode(SavedConnection.self, from: data) {
             if !legacy.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let migrated = SavedRadioProfile(connection: legacy)
-                return SavedConnectionCatalog(
+                let catalog = SavedConnectionCatalog(
                     activeProfileID: migrated.id,
                     activeConnection: legacy,
                     profiles: [migrated]
                 )
+                try? saveCatalog(catalog)
+                return catalog
             }
             return SavedConnectionCatalog(activeConnection: legacy)
         }
 
         return SavedConnectionCatalog()
+    }
+
+    static func deduplicated(
+        _ profiles: [SavedRadioProfile],
+        preferredActiveID: UUID?
+    ) -> (profiles: [SavedRadioProfile], activeProfileID: UUID?) {
+        var unique: [SavedRadioProfile] = []
+        var remappedActiveID = preferredActiveID
+
+        for entry in profiles {
+            let trimmedHost = entry.connection.host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedHost.isEmpty else { continue }
+
+            var normalized = entry
+            normalized.connection.host = trimmedHost
+
+            if let existingIdx = unique.firstIndex(where: { existing in
+                existing.connection.profile == normalized.connection.profile
+                    && existing.connection.host.caseInsensitiveCompare(trimmedHost) == .orderedSame
+                    && existing.connection.username == normalized.connection.username
+            }) {
+                if entry.id == preferredActiveID {
+                    unique[existingIdx].connection = normalized.connection
+                    remappedActiveID = unique[existingIdx].id
+                }
+            } else {
+                unique.append(normalized)
+            }
+        }
+
+        if let activeID = remappedActiveID, !unique.contains(where: { $0.id == activeID }) {
+            remappedActiveID = unique.first?.id
+        } else if remappedActiveID == nil {
+            remappedActiveID = unique.first?.id
+        }
+
+        return (unique, remappedActiveID)
     }
 
     func saveCatalog(_ catalog: SavedConnectionCatalog) throws {

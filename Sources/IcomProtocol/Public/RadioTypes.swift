@@ -64,10 +64,25 @@ public enum RadioProfile: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    public var micUSBModValue: UInt8 {
+        switch self {
+        case .ic7300mk2: 3
+        case .ic705: 2
+        }
+    }
+
     public var modSourceNames: [String] {
         switch self {
         case .ic7300mk2: ["MIC", "USB", "ACC", "MIC+USB", "MIC+ACC", "LAN"]
         case .ic705: ["MIC", "USB", "MIC+USB", "WLAN"]
+        }
+    }
+
+    /// Valid local-operation restore targets (never `MIC` alone and never `LAN`/`WLAN`).
+    public var selectableRestoreModValues: [UInt8] {
+        switch self {
+        case .ic7300mk2: [3, 1, 2, 4] // MIC+USB, USB, ACC, MIC+ACC
+        case .ic705: [2, 1]          // MIC+USB, USB
         }
     }
 

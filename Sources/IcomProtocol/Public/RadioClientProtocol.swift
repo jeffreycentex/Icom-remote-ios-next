@@ -31,6 +31,7 @@ public protocol RadioClientProtocol: Sendable {
     func setRepeaterToneTenthsHz(_ tenthsHz: UInt16) async throws
     func setRFPowerPercent(_ percent: Int) async throws
     func setModulationManagement(_ path: ModulationPath, enabled: Bool) async throws
+    func setModulationRestoreTarget(_ path: ModulationPath, source: UInt8?) async
 
     /// Explicit unlock gate ("Arm voice"). `startPTT()` refuses to key unless `isPTTArmed` is true.
     /// Automatically resets to `false` on disconnect, emergency stop, TX timeout, or error.

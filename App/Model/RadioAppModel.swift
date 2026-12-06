@@ -88,6 +88,8 @@ final class RadioAppModel {
     private static let tuningStepKey = "icom.vfo.tuningStepHz"
     private static let manageDataModKey = "icom.mod.manageData"
     private static let manageVoiceModKey = "icom.mod.manageVoice"
+    private static let restoreDataModKeyPrefix = "icom.mod.restoreData."
+    private static let restoreVoiceModKeyPrefix = "icom.mod.restoreVoice."
     private static let maxLogEntries = 500
     private static let maxTxSeconds = 180
 
@@ -208,7 +210,11 @@ final class RadioAppModel {
         self.state.managesVoiceMod = initialManageVoice
 
         startEventLoops()
+        let initialDataRestore = modulationRestoreTarget(for: .data, profile: catalog.activeConnection.profile)
+        let initialVoiceRestore = modulationRestoreTarget(for: .voice, profile: catalog.activeConnection.profile)
         Task { [client] in
+            await client.setModulationRestoreTarget(.data, source: initialDataRestore)
+            await client.setModulationRestoreTarget(.voice, source: initialVoiceRestore)
             try? await client.setModulationManagement(.data, enabled: initialManageData)
             try? await client.setModulationManagement(.voice, enabled: initialManageVoice)
         }
@@ -237,6 +243,14 @@ final class RadioAppModel {
             profile: target.profile,
             username: target.username,
             password: target.password
+        )
+        await client.setModulationRestoreTarget(
+            .data,
+            source: modulationRestoreTarget(for: .data, profile: target.profile)
+        )
+        await client.setModulationRestoreTarget(
+            .voice,
+            source: modulationRestoreTarget(for: .voice, profile: target.profile)
         )
         await audio.start(foregroundActive: sceneActive)
         do {
@@ -276,29 +290,46 @@ final class RadioAppModel {
     }
 
     func saveCredentials(_ connection: SavedConnection, asNewProfile: Bool = false) throws {
-        savedConnection = connection
+        var normalized = connection
         let trimmedHost = connection.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.host = trimmedHost
+        savedConnection = normalized
 
         if !trimmedHost.isEmpty {
             if asNewProfile {
-                let entry = SavedRadioProfile(connection: connection)
-                savedProfiles.append(entry)
-                activeProfileID = entry.id
+                if let dupIdx = savedProfiles.firstIndex(where: {
+                    $0.connection.profile == normalized.profile
+                        && $0.connection.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .caseInsensitiveCompare(trimmedHost) == .orderedSame
+                        && $0.connection.username == normalized.username
+                }) {
+                    savedProfiles[dupIdx].connection = normalized
+                    activeProfileID = savedProfiles[dupIdx].id
+                } else {
+                    let entry = SavedRadioProfile(connection: normalized)
+                    savedProfiles.append(entry)
+                    activeProfileID = entry.id
+                }
             } else if let activeID = activeProfileID,
                       let idx = savedProfiles.firstIndex(where: { $0.id == activeID }) {
-                savedProfiles[idx].connection = connection
+                savedProfiles[idx].connection = normalized
             } else if let matchIdx = savedProfiles.firstIndex(where: {
-                $0.connection.host.caseInsensitiveCompare(trimmedHost) == .orderedSame
-                    && $0.connection.profile == connection.profile
+                $0.connection.host.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .caseInsensitiveCompare(trimmedHost) == .orderedSame
+                    && $0.connection.profile == normalized.profile
             }) {
-                savedProfiles[matchIdx].connection = connection
+                savedProfiles[matchIdx].connection = normalized
                 activeProfileID = savedProfiles[matchIdx].id
             } else {
-                let entry = SavedRadioProfile(connection: connection)
+                let entry = SavedRadioProfile(connection: normalized)
                 savedProfiles.append(entry)
                 activeProfileID = entry.id
             }
         }
+
+        let cleaned = ConnectionStore.deduplicated(savedProfiles, preferredActiveID: activeProfileID)
+        savedProfiles = cleaned.profiles
+        activeProfileID = cleaned.activeProfileID
 
         try persistCatalog()
     }
@@ -488,6 +519,32 @@ final class RadioAppModel {
         defaults.set(enabled, forKey: key)
         do { try await client.setModulationManagement(path, enabled: enabled) }
         catch { reportActionError(error) }
+    }
+
+    func modulationRestoreTarget(for path: ModulationPath, profile: RadioProfile? = nil) -> UInt8 {
+        let activeProfile = profile ?? savedConnection.profile
+        let key = Self.restoreKey(for: path, profile: activeProfile)
+        if let raw = defaults.object(forKey: key) as? Int {
+            let value = UInt8(clamping: raw)
+            if activeProfile.selectableRestoreModValues.contains(value) {
+                return value
+            }
+        }
+        return activeProfile.micUSBModValue
+    }
+
+    func setModulationRestoreTarget(_ path: ModulationPath, source: UInt8, profile: RadioProfile? = nil) async {
+        let activeProfile = profile ?? savedConnection.profile
+        let sanitized = activeProfile.selectableRestoreModValues.contains(source)
+            ? source
+            : activeProfile.micUSBModValue
+        defaults.set(Int(sanitized), forKey: Self.restoreKey(for: path, profile: activeProfile))
+        await client.setModulationRestoreTarget(path, source: sanitized)
+    }
+
+    private static func restoreKey(for path: ModulationPath, profile: RadioProfile) -> String {
+        let prefix = (path == .data) ? restoreDataModKeyPrefix : restoreVoiceModKeyPrefix
+        return "\(prefix)\(profile.rawValue)"
     }
 
     // MARK: - PTT, Tune & Recording

@@ -189,6 +189,7 @@ struct ConnectionSettingsView: View {
                 }
 
                 Section("Modulation Paths") {
+                    let activeProfile = draft.profile
                     Toggle("Manage DATA MOD", isOn: Binding(
                         get: { model.state.managesDataMod },
                         set: { enabled in
@@ -200,6 +201,16 @@ struct ConnectionSettingsView: View {
                         Spacer()
                         Text(model.savedConnection.profile.sourceName(for: model.state.dataModSource))
                             .foregroundStyle(.secondary)
+                    }
+                    Picker("DATA MOD Restore", selection: Binding(
+                        get: { model.modulationRestoreTarget(for: .data, profile: activeProfile) },
+                        set: { value in
+                            Task { await model.setModulationRestoreTarget(.data, source: value, profile: activeProfile) }
+                        }
+                    )) {
+                        ForEach(activeProfile.selectableRestoreModValues, id: \.self) { value in
+                            Text(activeProfile.sourceName(for: value)).tag(value)
+                        }
                     }
 
                     Toggle("Manage DATA OFF MOD", isOn: Binding(
@@ -213,6 +224,16 @@ struct ConnectionSettingsView: View {
                         Spacer()
                         Text(model.savedConnection.profile.sourceName(for: model.state.voiceModSource))
                             .foregroundStyle(.secondary)
+                    }
+                    Picker("DATA OFF MOD Restore", selection: Binding(
+                        get: { model.modulationRestoreTarget(for: .voice, profile: activeProfile) },
+                        set: { value in
+                            Task { await model.setModulationRestoreTarget(.voice, source: value, profile: activeProfile) }
+                        }
+                    )) {
+                        ForEach(activeProfile.selectableRestoreModValues, id: \.self) { value in
+                            Text(activeProfile.sourceName(for: value)).tag(value)
+                        }
                     }
                 }
 

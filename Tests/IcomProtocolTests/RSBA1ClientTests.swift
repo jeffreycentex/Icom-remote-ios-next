@@ -424,7 +424,7 @@ struct RSBA1ClientTests {
         let store = makeTempStore()
         let config = makeConfig(profile: .ic7300mk2, host: "192.168.1.99")
 
-        // 1. Connect saves original DATA MOD (2) & DATA OFF MOD (0) before writing LAN (5).
+        // 1. Connect saves original DATA MOD (2) & coerces MIC (0) to MIC+USB (3) before writing LAN (5).
         let radio1 = SimulatedRSBA1Radio(
             advertisedName: "IC-7300MK2",
             advertisedCIVAddress: 0xB6,
@@ -441,7 +441,7 @@ struct RSBA1ClientTests {
 
         let journalWhileConnected = try store.load()
         #expect(journalWhileConnected["IC-7300MK2@192.168.1.99:DATA_MOD"] == 2)
-        #expect(journalWhileConnected["IC-7300MK2@192.168.1.99:DATA_OFF_MOD"] == 0)
+        #expect(journalWhileConnected["IC-7300MK2@192.168.1.99:DATA_OFF_MOD"] == 3)
         #expect(await radio1.dataModValue == 5)
         #expect(await radio1.voiceModValue == 5)
 
@@ -454,11 +454,11 @@ struct RSBA1ClientTests {
         #expect(journalAfterTune["IC-7300MK2@192.168.1.99:TUNE_MODE"] == nil)
         #expect(journalAfterTune["IC-7300MK2@192.168.1.99:TUNE_POWER"] == nil)
 
-        // Clean disconnect restores modulation originals, sends 0xC0 close, 0x40 magic=0x01, and 0x05 disconnects.
+        // Clean disconnect restores modulation originals (never MIC alone), sends 0xC0 close, 0x40 magic=0x01, and 0x05 disconnects.
         await client1.disconnect()
 
         #expect(await radio1.dataModValue == 2)
-        #expect(await radio1.voiceModValue == 0)
+        #expect(await radio1.voiceModValue == 3)
         #expect((try store.load()).isEmpty)
         #expect(await radio1.capturedCIVOpenClose.contains { $0.isClose && $0.magic == 0x00 })
         #expect(await radio1.capturedTokenMagics.contains(RSBA1Constants.tokenRemoveMagic))
@@ -612,7 +612,7 @@ struct RSBA1ClientTests {
         #expect(commandsAfterOff.contains([0x1A, 0x06, 0x00, 0x00]))
 
         await client.disconnect()
-        #expect(await radio.voiceModValue == 0)
+        #expect(await radio.voiceModValue == RadioProfile.ic7300mk2.micUSBModValue)
         #expect(await radio.dataModValue == 1)
     }
 
@@ -772,6 +772,58 @@ struct RSBA1ClientTests {
         #expect(await radio.frequencyHz == 21_300_000)
 
         await client.disconnect()
+    }
+
+    @Test("17. Radio already on LAN or MIC resets to MIC+USB on disconnect and honors custom restore targets")
+    func modRestoreAlwaysResetsToMicUSBOrConfiguredTarget() async throws {
+        // Case A: Radio starts with DATA MOD=LAN (5) and DATA OFF MOD=MIC (0)
+        let radio = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialDataMod: 5,
+            initialVoiceMod: 0
+        )
+        await radio.installHooks()
+
+        let store = makeTempStore()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: store,
+            timing: makeTiming()
+        )
+
+        try await client.connect(config: makeConfig(profile: .ic7300mk2))
+        #expect(await radio.dataModValue == 5)
+        #expect(await radio.voiceModValue == 5)
+
+        await client.disconnect()
+        #expect(await radio.dataModValue == RadioProfile.ic7300mk2.micUSBModValue)
+        #expect(await radio.voiceModValue == RadioProfile.ic7300mk2.micUSBModValue)
+        #expect((try store.load()).isEmpty)
+
+        // Case B: Custom restore targets (DATA MOD -> USB (1), DATA OFF MOD -> MIC+ACC (4))
+        let radio2 = SimulatedRSBA1Radio(
+            advertisedName: "IC-7300MK2",
+            advertisedCIVAddress: 0xB6,
+            initialDataMod: 3,
+            initialVoiceMod: 3
+        )
+        await radio2.installHooks()
+
+        let client2 = RSBA1ClientActor(
+            socketFactory: { radio2.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+        await client2.setModulationRestoreTarget(.data, source: 1)
+        await client2.setModulationRestoreTarget(.voice, source: 4)
+        try await client2.connect(config: makeConfig(profile: .ic7300mk2))
+        #expect(await radio2.dataModValue == 5)
+        #expect(await radio2.voiceModValue == 5)
+
+        await client2.disconnect()
+        #expect(await radio2.dataModValue == 1)
+        #expect(await radio2.voiceModValue == 4)
     }
 }
 
