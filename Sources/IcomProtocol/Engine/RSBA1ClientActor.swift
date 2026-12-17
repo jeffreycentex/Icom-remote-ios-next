@@ -51,6 +51,7 @@ public struct RSBA1TimingConfig: Sendable {
 public actor RSBA1ClientActor: RadioClientProtocol {
     public nonisolated let events: AsyncStream<RadioClientEvent>
     public nonisolated let rxAudioFrames: AsyncStream<Data>
+    public nonisolated var maxTransmitDuration: Duration { timing.maxTransmitDuration }
 
     private let socketFactory: UDPDatagramSocketFactory
     private let restoreStore: RestoreStore

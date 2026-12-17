@@ -519,18 +519,30 @@ public actor UDPStreamActor {
         guard pkt.count >= RSBA1Constants.controlSize else { return }
 
         let now = ContinuousClock.now
-        lastReceivedAt = now
-
         let pktType = pkt.readU16LE(at: 4)
         let pktSeq = pkt.readU16LE(at: 6)
 
         if let waiter = handshakeWaiter, waiter.expectedType == pktType {
+            lastReceivedAt = now
             handshakeWaiter = nil
             handshakeTask?.cancel()
             handshakeTask = nil
             waiter.continuation.resume(returning: pkt)
             return
         }
+
+        // Defense-in-depth: once a remoteSID is negotiated, ignore packets from mismatched senders.
+        // Control-stream TokenResponse (0x40) and ConnInfoNotice (0x90) are exempt because the radio
+        // can legitimately supply updated session IDs during reclaim or token renewal.
+        let pktSenderID = pkt.readU32BE(at: 8)
+        let isControlSessionUpdate = config.kind == .control
+            && pktType == RSBA1Constants.pktTypeData
+            && (pkt.count == RSBA1Constants.tokenSize || pkt.count == RSBA1Constants.connInfoSize)
+        if remoteSID != 0 && pktSenderID != remoteSID && !isControlSessionUpdate {
+            return
+        }
+
+        lastReceivedAt = now
 
         switch pktType {
         case RSBA1Constants.pktTypePing:

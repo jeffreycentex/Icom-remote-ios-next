@@ -136,6 +136,34 @@ struct CIVEngineTests {
         #expect(await engine.hasPendingTransaction == false)
     }
 
+    @Test("Engine captures matching reply that arrives before send returns")
+    func engineCapturesReplyDuringSend() async throws {
+        let engine = CIVCommandEngine(
+            retryInterval: .milliseconds(100),
+            maxAttempts: 1,
+            minimumPace: .milliseconds(0)
+        )
+
+        let replyFrame = CIVFrame(
+            destination: 0xE0,
+            source: 0xB6,
+            payload: Data([0x03, 0x00, 0x40, 0x07, 0x07, 0x00])
+        )
+
+        let reply = try await engine.execute(
+            command: [0x03],
+            radioAddress: 0xB6,
+            send: { _ in
+                // Simulate a fast LAN reply arriving before NWConnection.send's completion unwinds.
+                await engine.ingest(replyFrame)
+            },
+            matchReply: { $0.command == 0x03 }
+        )
+
+        #expect(reply == replyFrame)
+        #expect(await engine.hasPendingTransaction == false)
+    }
+
     @Test("Engine retries after dropped first attempt and succeeds on second")
     func engineRetryOnDroppedAttempt() async throws {
         let engine = CIVCommandEngine(

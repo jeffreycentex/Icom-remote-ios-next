@@ -6,6 +6,8 @@ public protocol RadioClientProtocol: Sendable {
     nonisolated var events: AsyncStream<RadioClientEvent> { get }
     /// Ordered 48 kHz mono 16-bit signed little-endian PCM payloads from the radio.
     nonisolated var rxAudioFrames: AsyncStream<Data> { get }
+    /// Maximum continuous voice transmit duration enforced by the client engine.
+    nonisolated var maxTransmitDuration: Duration { get }
 
     func connect(config: RadioConnectionConfig) async throws
     func wakeAndConnect(config: RadioConnectionConfig) async throws
@@ -43,4 +45,10 @@ public protocol RadioClientProtocol: Sendable {
 
     func runTune(_ kind: TuneKind) async throws
     func cancelTune() async
+}
+
+public extension RadioClientProtocol {
+    nonisolated var maxTransmitDuration: Duration {
+        RSBA1TimingConfig.standard.maxTransmitDuration
+    }
 }

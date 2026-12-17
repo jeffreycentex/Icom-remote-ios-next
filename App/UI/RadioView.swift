@@ -1335,9 +1335,18 @@ private struct HoldPTTButton: View {
                         onStop()
                     }
             )
+            .sensoryFeedback(.impact(weight: .medium), trigger: isTransmitting)
             .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
             .accessibilityLabel("Hold to Talk")
             .accessibilityValue(isTransmitting ? "Transmitting" : (isArmed ? "Armed" : "Locked"))
+            .accessibilityAction {
+                if isTransmitting {
+                    onStop()
+                } else if enabled {
+                    onStart()
+                }
+            }
             .accessibilityAction(named: "Start Transmit") {
                 if enabled { onStart() }
             }

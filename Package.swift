@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "IcomRemote",
     platforms: [
-        .iOS("27.1"),
+        .iOS("27.2"),
         .macOS(.v15)
     ],
     products: [

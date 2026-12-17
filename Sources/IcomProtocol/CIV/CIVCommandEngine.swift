@@ -10,6 +10,12 @@ public actor CIVCommandEngine {
         let continuation: CheckedContinuation<Void, Error>
     }
 
+    private struct PendingAttempt {
+        let id: UUID
+        let matchReply: @Sendable (CIVFrame) -> Bool
+        var earlyReply: CIVFrame?
+    }
+
     private struct ActiveWaiter {
         let id: UUID
         let matchReply: @Sendable (CIVFrame) -> Bool
@@ -25,6 +31,7 @@ public actor CIVCommandEngine {
 
     private var isBusBusy = false
     private var busWaiters: [BusWaiter] = []
+    private var pendingAttempt: PendingAttempt?
     private var activeWaiter: ActiveWaiter?
     private var cancelledIDs: Set<UUID> = []
     private var cancelGeneration: UInt64 = 0
@@ -41,11 +48,21 @@ public actor CIVCommandEngine {
     }
 
     public func ingest(_ frame: CIVFrame) {
-        guard let active = activeWaiter else { return }
-        if frame.isNak || active.matchReply(frame) {
-            activeWaiter = nil
-            active.timeoutTask.cancel()
-            active.continuation.resume(returning: frame)
+        if let active = activeWaiter {
+            if frame.isNak || active.matchReply(frame) {
+                activeWaiter = nil
+                active.timeoutTask.cancel()
+                active.continuation.resume(returning: frame)
+            }
+            return
+        }
+
+        if var pending = pendingAttempt,
+           pending.earlyReply == nil,
+           frame.isNak || pending.matchReply(frame)
+        {
+            pending.earlyReply = frame
+            pendingAttempt = pending
         }
     }
 
@@ -73,14 +90,39 @@ public actor CIVCommandEngine {
             }
 
             try await enforcePace(generation: generation)
-            try await send(encoded)
+
+            let attemptID = UUID()
+            pendingAttempt = PendingAttempt(id: attemptID, matchReply: matchReply, earlyReply: nil)
+            do {
+                try await send(encoded)
+            } catch {
+                if pendingAttempt?.id == attemptID {
+                    pendingAttempt = nil
+                }
+                throw error
+            }
+
+            let earlyReply: CIVFrame?
+            if pendingAttempt?.id == attemptID {
+                earlyReply = pendingAttempt?.earlyReply
+                pendingAttempt = nil
+            } else {
+                earlyReply = nil
+            }
 
             try Task.checkCancellation()
             if cancelGeneration != generation {
                 throw RadioClientError.cancelled
             }
 
-            if let reply = try await awaitSingleAttempt(matchReply: matchReply) {
+            let reply: CIVFrame?
+            if let earlyReply {
+                reply = earlyReply
+            } else {
+                reply = try await awaitSingleAttempt(matchReply: matchReply)
+            }
+
+            if let reply {
                 if reply.isNak {
                     throw RadioClientError.protocolError("Radio rejected CI-V command 0x\(commandHex)")
                 }
@@ -109,6 +151,7 @@ public actor CIVCommandEngine {
 
     public func cancelAll() {
         cancelGeneration &+= 1
+        pendingAttempt = nil
 
         if let active = activeWaiter {
             activeWaiter = nil

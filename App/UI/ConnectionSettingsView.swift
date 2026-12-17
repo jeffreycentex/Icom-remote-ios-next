@@ -64,11 +64,19 @@ struct ConnectionSettingsView: View {
                             }
                         }
                         .onDelete { offsets in
+                            var deleteError: String?
                             for index in offsets {
                                 let id = model.savedProfiles[index].id
-                                try? model.deleteSavedProfile(id: id)
+                                do {
+                                    try model.deleteSavedProfile(id: id)
+                                } catch {
+                                    deleteError = error.localizedDescription
+                                }
                             }
                             draft = model.savedConnection
+                            if let deleteError {
+                                statusFeedback = deleteError
+                            }
                         }
                     }
                 }

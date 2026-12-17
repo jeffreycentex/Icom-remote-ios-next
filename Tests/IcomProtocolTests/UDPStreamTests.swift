@@ -581,4 +581,49 @@ struct UDPStreamTests {
         #expect(sawDisconnect)
         await audioStream.stop(sendDisconnect: false)
     }
+
+    @Test("UDPStreamActor drops post-handshake packets with mismatched senderID")
+    func testDropsMismatchedSenderID() async throws {
+        let socket = MockDatagramSocket(localIPv4: 0xC0A8_0164, initialPort: 50061)
+        let expectedRemoteSID: UInt32 = 0x6677_8899
+        let spoofedRemoteSID: UInt32 = 0xDEAD_BEEF
+        await installHandshakeResponder(on: socket, radioSID: expectedRemoteSID)
+
+        let stream = UDPStreamActor(
+            config: fastConfig(kind: .civ, sendsPeriodicIdle: false),
+            socket: socket
+        )
+        try await stream.start(host: "192.168.1.10", remotePort: 50002)
+        let localSID = await stream.localSID
+
+        // Spoofed disconnect and spoofed data packet must both be ignored.
+        await socket.injectIncoming(
+            makeControlPacket(type: RSBA1Constants.pktTypeDisconnect, seq: 0, sentID: spoofedRemoteSID, rcvdID: localSID)
+        )
+        await socket.injectIncoming(
+            makePayloadPacket(seq: 1, sentID: spoofedRemoteSID, rcvdID: localSID, tag: 0xEE)
+        )
+        // Legitimate packet from negotiated remoteSID must still be delivered.
+        await socket.injectIncoming(
+            makePayloadPacket(seq: 1, sentID: expectedRemoteSID, rcvdID: localSID, tag: 0x42)
+        )
+
+        var receivedTag: UInt8?
+        var sawDisconnect = false
+        for await event in stream.events {
+            switch event {
+            case .remoteDisconnected:
+                sawDisconnect = true
+            case .payload(let data):
+                receivedTag = data[RSBA1Constants.civHeaderSize]
+            case .rttUpdated, .socketClosed:
+                break
+            }
+            if receivedTag != nil { break }
+        }
+
+        #expect(!sawDisconnect)
+        #expect(receivedTag == 0x42)
+        await stream.stop(sendDisconnect: false)
+    }
 }

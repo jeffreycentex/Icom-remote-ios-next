@@ -8,6 +8,7 @@ import Observation
 @MainActor
 final class RecordingCoordinator {
     private static let bookmarkDefaultsKey = "icom.recording.folderBookmark"
+    private static let failedExportsDefaultsKey = "icom.recording.failedExportFilenames"
 
     private let recorder = WAVRecorder()
     private let defaults: UserDefaults
@@ -32,6 +33,7 @@ final class RecordingCoordinator {
             self.folderBookmark = saved
             self.recordingFolderName = RecordingFiles.folderName(from: saved)
         }
+        loadPersistedFailedExports()
         startMonitoringFailures()
     }
 
@@ -85,6 +87,7 @@ final class RecordingCoordinator {
                     recordingMessage = "Saved \(exported.lastPathComponent) (\(durationText))"
                 } catch {
                     failedExports.append(result.url)
+                    persistFailedExports()
                     recordingMessage = "Saved locally (\(durationText)); export pending"
                     recordingError = error.localizedDescription
                 }
@@ -138,9 +141,34 @@ final class RecordingCoordinator {
         }
 
         failedExports = remaining
+        persistFailedExports()
         recordingError = lastError
         if exportedCount > 0 && remaining.isEmpty {
             recordingMessage = "Exported \(exportedCount) recording(s) to \(recordingFolderName ?? "folder")"
+        }
+    }
+
+    private func loadPersistedFailedExports() {
+        guard let filenames = defaults.stringArray(forKey: Self.failedExportsDefaultsKey),
+              !filenames.isEmpty,
+              let dir = try? RecordingFiles.recordingsDirectory()
+        else {
+            return
+        }
+        let existing = filenames
+            .map { dir.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        failedExports = existing
+        if existing.count != filenames.count {
+            persistFailedExports()
+        }
+    }
+
+    private func persistFailedExports() {
+        if failedExports.isEmpty {
+            defaults.removeObject(forKey: Self.failedExportsDefaultsKey)
+        } else {
+            defaults.set(failedExports.map(\.lastPathComponent), forKey: Self.failedExportsDefaultsKey)
         }
     }
 

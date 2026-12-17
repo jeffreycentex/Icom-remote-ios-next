@@ -90,11 +90,16 @@ final class RadioAppModel {
     private static let manageVoiceModKey = "icom.mod.manageVoice"
     private static let restoreDataModKeyPrefix = "icom.mod.restoreData."
     private static let restoreVoiceModKeyPrefix = "icom.mod.restoreVoice."
+    private static let clientNameKey = "icom.client.installName"
     private static let maxLogEntries = 500
-    private static let maxTxSeconds = 180
+    private static let maxConsecutiveTxAudioFailures = 5
 
     private let client: any RadioClientProtocol
     private let defaults: UserDefaults
+    private let installClientName: String
+    private var maxTxSeconds: Int {
+        max(1, Int(client.maxTransmitDuration.components.seconds))
+    }
     let audio = AudioSessionController()
     let recording = RecordingCoordinator()
     let liveActivity = RadioActivityController()
@@ -129,7 +134,7 @@ final class RadioAppModel {
 
     private(set) var sceneActive: Bool = true
     private(set) var activeSessionID = UUID()
-    private(set) var txRemainingSeconds: Int = maxTxSeconds
+    private(set) var txRemainingSeconds: Int
     private(set) var micPeakLevel: Float = 0
     private(set) var micClipped: Bool = false
     private(set) var logEntries: [RadioLogEntry] = []
@@ -138,6 +143,7 @@ final class RadioAppModel {
     private(set) var activeErrorBanner: String?
 
     @ObservationIgnored private var activeCaptureGeneration: UUID?
+    @ObservationIgnored private var consecutiveTxAudioSendFailures = 0
     @ObservationIgnored private var txCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var streamTasks: [Task<Void, Never>] = []
@@ -175,6 +181,17 @@ final class RadioAppModel {
     init(client: any RadioClientProtocol = RSBA1ClientActor(), defaults: UserDefaults = .standard) {
         self.client = client
         self.defaults = defaults
+        self.txRemainingSeconds = max(1, Int(client.maxTransmitDuration.components.seconds))
+
+        if let existingClientName = defaults.string(forKey: Self.clientNameKey),
+           !existingClientName.isEmpty {
+            self.installClientName = existingClientName
+        } else {
+            let suffix = String(UUID().uuidString.prefix(4)).uppercased()
+            let generated = "icom-ios-\(suffix)"
+            defaults.set(generated, forKey: Self.clientNameKey)
+            self.installClientName = generated
+        }
 
         let catalog = connectionStore.loadCatalog()
         self.savedConnection = catalog.activeConnection
@@ -232,17 +249,25 @@ final class RadioAppModel {
 
     private func performConnect(using connection: SavedConnection?, wakeRadio: Bool) async {
         let target = connection ?? savedConnection
+        var credentialSaveWarning: String?
         if let connection {
-            try? saveCredentials(connection, asNewProfile: false)
+            do {
+                try saveCredentials(connection, asNewProfile: false)
+            } catch {
+                let message = "Could not save credentials to Keychain: \(error.localizedDescription)"
+                credentialSaveWarning = message
+                appendLog(message, isError: true)
+            }
         }
-        activeErrorBanner = nil
+        activeErrorBanner = credentialSaveWarning
         activeSessionID = UUID()
 
         let config = RadioConnectionConfig(
             host: target.host.trimmingCharacters(in: .whitespacesAndNewlines),
             profile: target.profile,
             username: target.username,
-            password: target.password
+            password: target.password,
+            clientName: installClientName
         )
         await client.setModulationRestoreTarget(
             .data,
@@ -660,6 +685,7 @@ final class RadioAppModel {
     private func disarmAndStopTx(reason: String) async {
         audio.stopCapture()
         activeCaptureGeneration = nil
+        consecutiveTxAudioSendFailures = 0
         stopTxCountdown()
         if state.isTransmitting {
             await client.stopPTT(reason: reason, forceRadioUnkey: false)
@@ -697,7 +723,19 @@ final class RadioAppModel {
             for await (generation, data) in micFrames {
                 guard let self else { return }
                 guard self.state.isTransmitting, generation == self.activeCaptureGeneration else { continue }
-                try? await self.client.sendTxPCM48kMono16(data)
+                do {
+                    try await self.client.sendTxPCM48kMono16(data)
+                    self.consecutiveTxAudioSendFailures = 0
+                } catch {
+                    self.consecutiveTxAudioSendFailures += 1
+                    if self.consecutiveTxAudioSendFailures >= Self.maxConsecutiveTxAudioFailures {
+                        self.consecutiveTxAudioSendFailures = 0
+                        let message = "TX audio send failed: \(error.localizedDescription)"
+                        self.appendLog(message, isError: true)
+                        self.activeErrorBanner = message
+                        await self.disarmAndStopTx(reason: "TX audio stream failed")
+                    }
+                }
             }
         })
 
@@ -729,6 +767,7 @@ final class RadioAppModel {
             if !newState.isTransmitting {
                 audio.stopCapture()
                 activeCaptureGeneration = nil
+                consecutiveTxAudioSendFailures = 0
                 stopTxCountdown()
             }
             if !newState.phase.hasOpenSession && wasOpen {
@@ -745,6 +784,7 @@ final class RadioAppModel {
         case .pttAutoStopped(let reason):
             audio.stopCapture()
             activeCaptureGeneration = nil
+            consecutiveTxAudioSendFailures = 0
             stopTxCountdown()
             appendLog("PTT stopped: \(reason)", isError: false)
         }
@@ -816,7 +856,7 @@ final class RadioAppModel {
 
     private func startTxCountdown() {
         txCountdownTask?.cancel()
-        txRemainingSeconds = Self.maxTxSeconds
+        txRemainingSeconds = maxTxSeconds
         txCountdownTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
@@ -829,7 +869,7 @@ final class RadioAppModel {
     private func stopTxCountdown() {
         txCountdownTask?.cancel()
         txCountdownTask = nil
-        txRemainingSeconds = Self.maxTxSeconds
+        txRemainingSeconds = maxTxSeconds
     }
 
     private func reportActionError(_ error: any Error) {

@@ -18,6 +18,7 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
     private var _localPort: UInt16 = 0
     private var _localIPv4: UInt32 = 0
     private var _isClosed = false
+    private var _consecutiveReceiveErrors = 0
     private var connectContinuation: CheckedContinuation<Void, Error>?
 
     #if canImport(Network)
@@ -223,7 +224,23 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
                     self.handleConnectionTermination()
                     return
                 }
+                let errorCount = self.lock.withLock { () -> Int in
+                    self._consecutiveReceiveErrors += 1
+                    return self._consecutiveReceiveErrors
+                }
+                // Back off on repeated receive errors to avoid spinning hot on a wedged path.
+                let shift = min(errorCount - 1, 3)
+                let delayMs = min(50 * (1 << shift), 500)
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                    guard let self else { return }
+                    let stillActive = self.lock.withLock { !self._isClosed && self.connection === nwConnection }
+                    if stillActive {
+                        self.scheduleReceive(on: nwConnection)
+                    }
+                }
+                return
             }
+            self.lock.withLock { self._consecutiveReceiveErrors = 0 }
             self.scheduleReceive(on: nwConnection)
         }
     }
