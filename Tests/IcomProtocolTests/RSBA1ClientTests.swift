@@ -825,6 +825,58 @@ struct RSBA1ClientTests {
         #expect(await radio2.dataModValue == 1)
         #expect(await radio2.voiceModValue == 4)
     }
+
+    @Test("18. CW works on both radios, WFM is IC-705 only, and both lock voice PTT")
+    func cwAndWfmSupportByProfile() async throws {
+        // IC-7300MK2: CW allowed, WFM rejected
+        let radio7300 = SimulatedRSBA1Radio(advertisedName: "IC-7300MK2", advertisedCIVAddress: 0xB6)
+        await radio7300.installHooks()
+        let client7300 = RSBA1ClientActor(
+            socketFactory: { radio7300.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+        try await client7300.connect(config: makeConfig(profile: .ic7300mk2))
+
+        try await client7300.setOperatingMode(.cw, dataMode: true, filter: 2)
+        #expect(await radio7300.modeCode == RadioMode.cw.civCode)
+        #expect(await radio7300.filter == 2)
+        #expect(await radio7300.dataMode == false)
+
+        await #expect(throws: RadioClientError.self) {
+            try await client7300.setPTTArmed(true)
+        }
+        await #expect(throws: RadioClientError.self) {
+            try await client7300.setOperatingMode(.wfm, dataMode: false, filter: 1)
+        }
+        await client7300.disconnect()
+
+        // IC-705: both CW and WFM allowed, both lock voice PTT
+        let radio705 = SimulatedRSBA1Radio(
+            advertisedName: "IC-705",
+            advertisedCIVAddress: 0xA4,
+            initialDataMod: 3,
+            initialVoiceMod: 3
+        )
+        await radio705.installHooks()
+        let client705 = RSBA1ClientActor(
+            socketFactory: { radio705.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+        try await client705.connect(config: makeConfig(profile: .ic705))
+
+        try await client705.setOperatingMode(.wfm, dataMode: false, filter: 1)
+        #expect(await radio705.modeCode == RadioMode.wfm.civCode)
+        await #expect(throws: RadioClientError.self) {
+            try await client705.setPTTArmed(true)
+        }
+
+        try await client705.setOperatingMode(.cw, dataMode: false, filter: 3)
+        #expect(await radio705.modeCode == RadioMode.cw.civCode)
+        #expect(await radio705.filter == 3)
+        await client705.disconnect()
+    }
 }
 
 // MARK: - Simulated RS-BA1 Radio Harness

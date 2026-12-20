@@ -199,7 +199,10 @@ struct RadioView: View {
                 .presentationDetents([.medium, .large])
         }
         .sheet(item: $editingQuickSet) { item in
-            QuickSetEditorSheet(item: item) { updated in
+            QuickSetEditorSheet(
+                item: item,
+                supportedModes: model.savedConnection.profile.supportedModes
+            ) { updated in
                 model.updateQuickSet(updated)
             }
         }
@@ -332,7 +335,7 @@ struct RadioView: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
-        .tint(model.state.phase.hasOpenSession ? .secondary : .accentColor)
+        .tint(model.state.phase.hasOpenSession ? .red : .accentColor)
     }
 
     private var wideHeaderBar: some View {
@@ -430,12 +433,22 @@ struct RadioView: View {
                 showingVFOPopover = true
             }
 
-            // Row 3: Operating Modes (LSB / USB / AM / FM) + DATA
-            HStack(spacing: 8) {
-                ForEach(RadioMode.allCases, id: \.self) { mode in
+            // Row 3: Operating Modes (USB / LSB / CW / AM / FM [+ WFM on IC-705]) + DATA
+            HStack(spacing: 5) {
+                ForEach(profile.supportedModes, id: \.self) { mode in
                     let selected = model.state.unsupportedModeCode == nil && model.state.mode == mode
-                    Button(mode.rawValue.uppercased()) {
-                        Task { await model.setOperatingMode(mode, dataMode: model.state.dataMode, filter: model.state.filter) }
+                    Button {
+                        Task {
+                            await model.setOperatingMode(
+                                mode,
+                                dataMode: mode.supportsDataMode ? model.state.dataMode : false,
+                                filter: model.state.filter
+                            )
+                        }
+                    } label: {
+                        Text(mode.rawValue.uppercased())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -444,9 +457,10 @@ struct RadioView: View {
                     .disabled(!enabled)
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
-                Button("DATA") {
+                let dataAllowed = enabled && model.state.unsupportedModeCode == nil && model.state.mode.supportsDataMode
+                Button {
                     Task {
                         await model.setOperatingMode(
                             model.state.mode,
@@ -454,12 +468,16 @@ struct RadioView: View {
                             filter: model.state.filter
                         )
                     }
+                } label: {
+                    Text("DATA")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .tint(model.state.dataMode ? .orange : .secondary.opacity(0.25))
-                .foregroundStyle(model.state.dataMode ? .white : .primary)
-                .disabled(!enabled)
+                .tint(model.state.dataMode && dataAllowed ? .orange : .secondary.opacity(0.25))
+                .foregroundStyle(model.state.dataMode && dataAllowed ? .white : .primary)
+                .disabled(!dataAllowed)
             }
 
             // Row 4: IF Filters (FIL1 / FIL2 / FIL3) + Speech Compressor (COMP)
@@ -527,7 +545,7 @@ struct RadioView: View {
                     accessibilityTitle: "Noise Blanker",
                     isOn: model.state.noiseBlankerEnabled,
                     levelPercent: Int(sliderNBLevelPercent.rounded()),
-                    activeTint: .teal,
+                    activeTint: Color(red: 0.0, green: 0.42, blue: 0.46),
                     enabled: enabled,
                     showPopover: $showingNBLevelPopover,
                     onToggle: { Task { await model.toggleNoiseBlanker() } }
@@ -546,7 +564,7 @@ struct RadioView: View {
                     accessibilityTitle: "Noise Reduction",
                     isOn: model.state.noiseReductionEnabled,
                     levelPercent: Int(sliderNRLevelPercent.rounded()),
-                    activeTint: .cyan,
+                    activeTint: Color(red: 0.0, green: 0.38, blue: 0.66),
                     enabled: enabled,
                     showPopover: $showingNRLevelPopover,
                     onToggle: { Task { await model.toggleNoiseReduction() } }
@@ -565,7 +583,7 @@ struct RadioView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .tint(model.state.autoNotchEnabled ? .mint : .secondary.opacity(0.25))
+                .tint(model.state.autoNotchEnabled ? Color(red: 0.06, green: 0.44, blue: 0.30) : .secondary.opacity(0.25))
                 .foregroundStyle(model.state.autoNotchEnabled ? .white : .primary)
                 .disabled(!enabled)
                 .accessibilityLabel("Auto Notch Filter")
@@ -919,6 +937,7 @@ struct RadioView: View {
                     .padding(.horizontal, 8)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
                 .tint(.red)
                 .accessibilityLabel("Emergency Stop")
             }
@@ -978,6 +997,7 @@ struct RadioView: View {
                     .frame(width: 62, height: buttonHeight)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
                 .tint(.red)
                 .accessibilityLabel("Emergency Stop")
             }
@@ -1007,7 +1027,8 @@ struct RadioView: View {
     }
 
     private func tuneButton(title: String, kind: TuneKind) -> some View {
-        Button(model.state.isTuning ? "Cancel" : title) {
+        let canTune = model.state.phase.hasOpenSession && !model.state.isTransmitting
+        return Button {
             Task {
                 if model.state.isTuning {
                     await model.cancelTune()
@@ -1015,11 +1036,16 @@ struct RadioView: View {
                     await model.runTune(kind)
                 }
             }
+        } label: {
+            Text(model.state.isTuning ? "Cancel" : title)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
         }
         .buttonStyle(.bordered)
+        .tint(.primary)
+        .foregroundStyle(canTune ? .primary : .secondary)
         .controlSize(.small)
-        .frame(maxWidth: .infinity)
-        .disabled(!model.state.phase.hasOpenSession || model.state.isTransmitting)
+        .disabled(!canTune)
     }
 
     private var phaseColor: Color {
@@ -1057,6 +1083,7 @@ private struct DSPLevelChip<PopoverContent: View>: View {
             onToggle()
         } label: {
             Text(title)
+                .fontWeight(isOn ? .semibold : .regular)
                 .frame(minWidth: 28)
         }
         .buttonStyle(.borderedProminent)
@@ -1299,11 +1326,17 @@ private struct QuickSetEditorSheet: View {
     @State private var filter: Int
 
     private let itemID: Int
+    private let availableModes: [RadioMode]
     private let onSave: (QuickSet) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    init(item: QuickSet, onSave: @escaping (QuickSet) -> Void) {
+    init(item: QuickSet, supportedModes: [RadioMode], onSave: @escaping (QuickSet) -> Void) {
         self.itemID = item.id
+        var modes = supportedModes
+        if let existing = item.mode, !modes.contains(existing) {
+            modes.append(existing)
+        }
+        self.availableModes = modes
         self._label = State(initialValue: item.label)
         self._frequencyKHz = State(initialValue: item.frequencyKHz)
         self._recallModeEnabled = State(initialValue: item.mode != nil)
@@ -1327,13 +1360,15 @@ private struct QuickSetEditorSheet: View {
 
                     if recallModeEnabled {
                         Picker("Mode", selection: $selectedMode) {
-                            ForEach(RadioMode.allCases, id: \.self) { mode in
+                            ForEach(availableModes, id: \.self) { mode in
                                 Text(mode.rawValue.uppercased()).tag(mode)
                             }
                         }
                         .pickerStyle(.segmented)
 
-                        Toggle("DATA Mode", isOn: $dataMode)
+                        if selectedMode.supportsDataMode {
+                            Toggle("DATA Mode", isOn: $dataMode)
+                        }
 
                         Picker("IF Filter", selection: $filter) {
                             Text("FIL1").tag(1)
@@ -1358,7 +1393,7 @@ private struct QuickSetEditorSheet: View {
                                 label: label,
                                 frequencyKHz: frequencyKHz,
                                 mode: recallModeEnabled ? selectedMode : nil,
-                                dataMode: dataMode,
+                                dataMode: selectedMode.supportsDataMode ? dataMode : false,
                                 filter: filter
                             )
                         )

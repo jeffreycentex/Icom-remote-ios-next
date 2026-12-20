@@ -445,20 +445,26 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     }
 
     public func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async throws {
-        _ = try requireReadyForControl()
+        let config = try requireReadyForControl()
+        guard config.profile.supportedModes.contains(mode) else {
+            throw RadioClientError.invalidInput("\(config.profile.name) does not support \(mode.rawValue.uppercased()) mode")
+        }
         guard (1...3).contains(filter) else {
             throw RadioClientError.invalidInput("IF filter must be 1, 2, or 3")
         }
         _ = try await executeCIV([0x06, mode.civCode, UInt8(filter)]) { frame in
             frame.isAck || frame.command == 0x01 || frame.command == 0x04
         }
-        let dataCmd: [UInt8] = dataMode ? [0x1A, 0x06, 0x01, UInt8(filter)] : [0x1A, 0x06, 0x00, 0x00]
-        _ = try await executeCIV(dataCmd) { frame in
-            frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+        let effectiveDataMode = mode.supportsDataMode ? dataMode : false
+        if mode.supportsDataMode {
+            let dataCmd: [UInt8] = effectiveDataMode ? [0x1A, 0x06, 0x01, UInt8(filter)] : [0x1A, 0x06, 0x00, 0x00]
+            _ = try await executeCIV(dataCmd) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+            }
         }
         state.mode = mode
         state.unsupportedModeCode = nil
-        state.dataMode = dataMode
+        state.dataMode = effectiveDataMode
         state.filter = filter
         disarmIfVoicePathInvalid()
         publishState()
@@ -1243,6 +1249,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         guard !frame.isAck && !frame.isNak else { return }
         let idx = frame.payload.startIndex
         let prevUnsupported = state.unsupportedModeCode
+        let prevVoiceSupported = (state.unsupportedModeCode == nil) && state.mode.supportsVoicePTT
         let prevDataMode = state.dataMode
         var changed = false
 
@@ -1260,6 +1267,9 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 if state.mode != mode || state.unsupportedModeCode != nil {
                     state.mode = mode
                     state.unsupportedModeCode = nil
+                    if !mode.supportsDataMode && state.dataMode {
+                        state.dataMode = false
+                    }
                     changed = true
                 }
             } else if state.unsupportedModeCode != modeByte {
@@ -1410,11 +1420,13 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             break
         }
 
-        if state.unsupportedModeCode != nil && state.unsupportedModeCode != prevUnsupported {
+        let nowVoiceSupported = (state.unsupportedModeCode == nil) && state.mode.supportsVoicePTT
+        if (!nowVoiceSupported && prevVoiceSupported)
+            || (state.unsupportedModeCode != nil && state.unsupportedModeCode != prevUnsupported) {
             if ownsVoicePTT {
                 state.isPTTArmed = false
                 Task { [weak self] in
-                    await self?.autoDisarmAndStopPTT(reason: "Mode changed to unsupported voice mode")
+                    await self?.autoDisarmAndStopPTT(reason: "Mode changed to non-voice mode")
                 }
             } else if state.isPTTArmed {
                 state.isPTTArmed = false
@@ -1981,8 +1993,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         guard !state.tuneRestorePending else {
             throw RadioClientError.transmitLocked("Tune settings restore is pending")
         }
-        guard state.unsupportedModeCode == nil else {
-            throw RadioClientError.transmitLocked("Unsupported voice operating mode")
+        guard state.unsupportedModeCode == nil, state.mode.supportsVoicePTT else {
+            throw RadioClientError.transmitLocked("Voice PTT is not available in \(state.operatingModeDisplay) mode")
         }
         return config
     }
@@ -2001,7 +2013,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
     private func disarmIfVoicePathInvalid() {
         guard state.isPTTArmed else { return }
-        if state.unsupportedModeCode != nil {
+        if state.unsupportedModeCode != nil || !state.mode.supportsVoicePTT {
             state.isPTTArmed = false
             return
         }

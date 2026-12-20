@@ -36,6 +36,13 @@ public enum RadioProfile: String, Codable, CaseIterable, Sendable {
         self == .ic7300mk2
     }
 
+    public var supportedModes: [RadioMode] {
+        switch self {
+        case .ic7300mk2: [.usb, .lsb, .cw, .am, .fm]
+        case .ic705: [.usb, .lsb, .cw, .am, .fm, .wfm]
+        }
+    }
+
     public func supportsPreamp2(atFrequencyHz hz: UInt64) -> Bool {
         switch self {
         case .ic7300mk2: true
@@ -137,15 +144,19 @@ public struct RadioConnectionConfig: Equatable, Sendable {
 public enum RadioMode: String, Codable, CaseIterable, Sendable {
     case usb
     case lsb
+    case cw
     case am
     case fm
+    case wfm
 
     public var civCode: UInt8 {
         switch self {
         case .lsb: 0x00
         case .usb: 0x01
         case .am: 0x02
+        case .cw: 0x03
         case .fm: 0x05
+        case .wfm: 0x06
         }
     }
 
@@ -154,8 +165,26 @@ public enum RadioMode: String, Codable, CaseIterable, Sendable {
         case 0x00: self = .lsb
         case 0x01: self = .usb
         case 0x02: self = .am
+        case 0x03: self = .cw
         case 0x05: self = .fm
+        case 0x06: self = .wfm
         default: return nil
+        }
+    }
+
+    /// Whether voice PTT microphone transmit is permitted in this mode.
+    public var supportsVoicePTT: Bool {
+        switch self {
+        case .usb, .lsb, .am, .fm: true
+        case .cw, .wfm: false
+        }
+    }
+
+    /// Whether Icom CI-V `1A 06` DATA mode applies to this operating mode.
+    public var supportsDataMode: Bool {
+        switch self {
+        case .usb, .lsb, .am, .fm: true
+        case .cw, .wfm: false
         }
     }
 

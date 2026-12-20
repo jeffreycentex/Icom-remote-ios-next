@@ -173,6 +173,8 @@ final class RadioAppModel {
             && audio.isRunning
             && audio.microphoneAvailable
             && !audio.isAirPlayOutput
+            && state.unsupportedModeCode == nil
+            && state.mode.supportsVoicePTT
             && !state.isTuning
             && !state.transmitUncertain
     }
@@ -183,6 +185,9 @@ final class RadioAppModel {
         if audio.isAirPlayOutput { return "AirPlay output is receive-only. Switch route to transmit." }
         if !audio.isRunning { return "Audio engine inactive." }
         if !audio.microphoneAvailable { return "Microphone unavailable on current audio route." }
+        if state.unsupportedModeCode != nil || !state.mode.supportsVoicePTT {
+            return "Voice PTT unavailable in \(state.operatingModeDisplay) mode."
+        }
         if state.isTuning { return "Tuning in progress." }
         if state.transmitUncertain { return "TX state uncertain — tap Emergency STOP." }
         if !isArmed { return "Enable Arm voice to unlock PTT." }
