@@ -552,6 +552,65 @@ struct CIVEngineTests {
         #expect(FrequencyInput.megahertz(14_000_000) == "14")
     }
 
+    @Test("FrequencyInput displayKHz, rangeText, parseUserInput, and grid-aligned stepping")
+    func frequencyDisplayParseAndStep() {
+        // Fixed-format display with thousands grouping and 3 decimals
+        #expect(FrequencyInput.displayKHz(0) == "0.000")
+        #expect(FrequencyInput.displayKHz(500_000) == "500.000")
+        #expect(FrequencyInput.displayKHz(7_074_500) == "7,074.500")
+        #expect(FrequencyInput.displayKHz(10_000_000) == "10,000.000")
+        #expect(FrequencyInput.displayKHz(144_200_125) == "144,200.125")
+
+        // Radio-profile range text
+        #expect(
+            FrequencyInput.rangeText(
+                minHz: RadioProfile.ic7300mk2.minFrequencyHz,
+                maxHz: RadioProfile.ic7300mk2.maxFrequencyHz
+            ) == "30–74800 kHz"
+        )
+        #expect(
+            FrequencyInput.rangeText(
+                minHz: RadioProfile.ic705.minFrequencyHz,
+                maxHz: RadioProfile.ic705.maxFrequencyHz
+            ) == "30–470000 kHz"
+        )
+
+        // Flexible user input parsing with radio-specific bounds
+        let ic7300Min = RadioProfile.ic7300mk2.minFrequencyHz
+        let ic7300Max = RadioProfile.ic7300mk2.maxFrequencyHz
+        let ic705Min = RadioProfile.ic705.minFrequencyHz
+        let ic705Max = RadioProfile.ic705.maxFrequencyHz
+
+        #expect(FrequencyInput.parseUserInput("7074", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_000)
+        #expect(FrequencyInput.parseUserInput("7074.5", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_500)
+        #expect(FrequencyInput.parseUserInput("7,074.5", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_500)
+        #expect(FrequencyInput.parseUserInput("7.074 MHz", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_000)
+        #expect(FrequencyInput.parseUserInput("7.074mhz", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_000)
+        #expect(FrequencyInput.parseUserInput("7074 kHz", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_000)
+        #expect(FrequencyInput.parseUserInput("7074000 Hz", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == 7_074_000)
+        #expect(FrequencyInput.parseUserInput("7074,5", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ",") == 7_074_500)
+
+        // 2m frequency rejected on IC-7300MK2, accepted on IC-705
+        #expect(FrequencyInput.parseUserInput("144.2 MHz", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == nil)
+        #expect(FrequencyInput.parseUserInput("144.2 MHz", minHz: ic705Min, maxHz: ic705Max, decimalSeparator: ".") == 144_200_000)
+
+        // Below minimum or malformed
+        #expect(FrequencyInput.parseUserInput("29.9", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == nil)
+        #expect(FrequencyInput.parseUserInput("", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == nil)
+        #expect(FrequencyInput.parseUserInput("-7074", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == nil)
+        #expect(FrequencyInput.parseUserInput("7,07.5", minHz: ic7300Min, maxHz: ic7300Max, decimalSeparator: ".") == nil)
+
+        // Grid-aligned stepping
+        #expect(FrequencyInput.step(7_074_030, by: .hz100, direction: 1, minHz: ic7300Min, maxHz: ic7300Max) == 7_074_100)
+        #expect(FrequencyInput.step(7_074_030, by: .hz100, direction: -1, minHz: ic7300Min, maxHz: ic7300Max) == 7_074_000)
+        #expect(FrequencyInput.step(7_074_100, by: .hz100, direction: 1, minHz: ic7300Min, maxHz: ic7300Max) == 7_074_200)
+        #expect(FrequencyInput.step(7_074_100, by: .hz100, direction: -1, minHz: ic7300Min, maxHz: ic7300Max) == 7_074_000)
+        #expect(FrequencyInput.step(7_074_030, by: .khz1, direction: 0, minHz: ic7300Min, maxHz: ic7300Max) == 7_074_030)
+        // Clamping at radio limits
+        #expect(FrequencyInput.step(ic7300Min, by: .khz25, direction: -1, minHz: ic7300Min, maxHz: ic7300Max) == ic7300Min)
+        #expect(FrequencyInput.step(ic7300Max, by: .khz25, direction: 1, minHz: ic7300Min, maxHz: ic7300Max) == ic7300Max)
+    }
+
     @Test("CTCSS 3-byte BCD tone encoding and decoding matches wfview wire format")
     func ctcssToneRoundTrip() {
         let pl88_5 = CIVCodec.encodeCTCSSTenths(885)

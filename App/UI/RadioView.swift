@@ -24,8 +24,6 @@ struct RadioView: View {
 
     @Bindable var model: RadioAppModel
 
-    @State private var frequencyText: String = ""
-    @FocusState private var frequencyFocused: Bool
     @State private var selectedTab: DashboardTab = .quickTune
     @State private var compactSliderKind: CompactSliderKind = .txPower
     @State private var editingQuickSet: QuickSet?
@@ -94,6 +92,7 @@ struct RadioView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .background(Color(.systemGroupedBackground))
 
                 case .outerLandscape, .portrait:
                     let isOuterLandscape = (layout == .outerLandscape)
@@ -108,6 +107,8 @@ struct RadioView: View {
                             }
                             .padding(12)
                         }
+                        .scrollDismissesKeyboard(.interactively)
+                        .background(Color(.systemGroupedBackground))
                         Divider()
                         if isOuterLandscape {
                             outerLandscapeTransmitBar
@@ -138,18 +139,6 @@ struct RadioView: View {
                     .frame(width: 28, height: 28)
                     settingsToolbarButton
                 }
-                ToolbarItemGroup(placement: .keyboard) {
-                    if frequencyFocused {
-                        Spacer()
-                        Button("Set frequency") {
-                            applyFrequencyInput()
-                        }
-                        .fontWeight(.semibold)
-                        Button("Done") {
-                            frequencyFocused = false
-                        }
-                    }
-                }
             }
             .onChange(of: layout) { _, _ in
                 model.disarmForUIInteraction(reason: "Screen layout changed")
@@ -171,11 +160,6 @@ struct RadioView: View {
             sliderRFGainPercent = Double(model.state.rfGainPercent)
             sliderNBLevelPercent = Double(model.state.noiseBlankerLevelPercent)
             sliderNRLevelPercent = Double(model.state.noiseReductionLevelPercent)
-        }
-        .onChange(of: model.state.frequencyHz) { _, newHz in
-            if !frequencyFocused && newHz > 0 {
-                frequencyText = FrequencyInput.kilohertz(newHz)
-            }
         }
         .onChange(of: model.state.rfPowerPercent) { _, newPct in
             if !isDraggingPower { sliderPowerPercent = Double(newPct) }
@@ -394,7 +378,10 @@ struct RadioView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
     }
 
     private var statusCard: some View {
@@ -425,7 +412,10 @@ struct RadioView: View {
             }
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     private func frequencyAndModeCard(unfoldedLandscape: Bool) -> some View {
@@ -435,121 +425,9 @@ struct RadioView: View {
         let preampActive = model.state.preamp != .off
 
         return VStack(alignment: .leading, spacing: unfoldedLandscape ? 9 : 11) {
-            // Row 1: VFO Frequency Readout + Direct kHz Entry
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(model.state.frequencyHz > 0 ? FrequencyInput.kilohertz(model.state.frequencyHz) : "—")
-                    .font(.system(size: unfoldedLandscape ? 28 : 30, weight: .bold, design: .monospaced))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-
-                Text("kHz")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                if let unsupported = model.state.unsupportedModeCode {
-                    Text(RadioMode.displayName(forCIVCode: unsupported))
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 4) {
-                    TextField("Set kHz", text: $frequencyText)
-                        .keyboardType(.decimalPad)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                        .frame(width: frequencyFocused ? 86 : 108)
-                        .focused($frequencyFocused)
-                        .disabled(!enabled)
-                        .onSubmit { applyFrequencyInput() }
-
-                    if frequencyFocused {
-                        Button("Set") {
-                            applyFrequencyInput()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(FrequencyInput.hertz(fromKHz: frequencyText) == nil)
-                    }
-                }
-            }
-
-            // Row 2: Tactile Step Tuning (-  [ 1 kHz ]  +) + VFO / Split / Repeater Button
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Button {
-                        Task { await model.stepFrequency(direction: -1) }
-                    } label: {
-                        Image(systemName: "minus")
-                            .font(.subheadline.weight(.bold))
-                            .frame(width: 28, height: 24)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!enabled)
-                    .accessibilityLabel("Step Frequency Down")
-
-                    Button {
-                        model.cycleTuningStep()
-                    } label: {
-                        Text(model.tuningStep.label)
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .lineLimit(1)
-                            .frame(minWidth: 66)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .contextMenu {
-                        ForEach(TuningStep.allCases, id: \.self) { step in
-                            Button {
-                                model.tuningStep = step
-                            } label: {
-                                HStack {
-                                    Text(step.label)
-                                    if model.tuningStep == step {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .accessibilityLabel("Tuning Step")
-                    .accessibilityValue(model.tuningStep.label)
-
-                    Button {
-                        Task { await model.stepFrequency(direction: 1) }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.subheadline.weight(.bold))
-                            .frame(width: 28, height: 24)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!enabled)
-                    .accessibilityLabel("Step Frequency Up")
-                }
-
-                Spacer(minLength: 8)
-
-                Button {
-                    model.disarmForUIInteraction(reason: "VFO & Split popover opened")
-                    showingVFOPopover = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(model.state.vfoSummaryBadge)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.bold))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .tint(model.state.hasNonDefaultVFOSplitOrTone ? .orange : .secondary.opacity(0.25))
-                .foregroundStyle(model.state.hasNonDefaultVFOSplitOrTone ? .white : .primary)
-                .disabled(!enabled)
-                .accessibilityLabel("VFO, Split, and Repeater")
+            FrequencyDisplay(model: model, isCompact: unfoldedLandscape) {
+                model.disarmForUIInteraction(reason: "VFO & Split popover opened")
+                showingVFOPopover = true
             }
 
             // Row 3: Operating Modes (LSB / USB / AM / FM) + DATA
@@ -697,7 +575,10 @@ struct RadioView: View {
             }
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     private func filterButton(_ filter: Int) -> some View {
@@ -807,7 +688,10 @@ struct RadioView: View {
                 .padding(.vertical, 10)
             }
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     private func metersCard(compact: Bool) -> some View {
@@ -839,7 +723,10 @@ struct RadioView: View {
             )
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     private func quickTuneAndLogCard(unfoldedLandscape: Bool) -> some View {
@@ -892,21 +779,29 @@ struct RadioView: View {
                         .controlSize(.small)
                         .disabled(!model.state.phase.hasOpenSession)
                         .contextMenu {
-                            Button("Edit Preset…") { editingQuickSet = item }
+                            Button {
+                                editingQuickSet = item
+                            } label: {
+                                Label("Edit Preset…", systemImage: "pencil")
+                            }
                             if model.state.frequencyHz > 0 {
-                                Button("Save Current VFO & Mode") {
+                                Button {
                                     var updated = item
                                     updated.frequencyKHz = FrequencyInput.kilohertz(model.state.frequencyHz)
                                     updated.mode = model.state.mode
                                     updated.dataMode = model.state.dataMode
                                     updated.filter = model.state.filter
                                     model.updateQuickSet(updated)
+                                } label: {
+                                    Label("Save Current VFO & Mode", systemImage: "bookmark.fill")
                                 }
-                                Button("Save Frequency Only") {
+                                Button {
                                     var updated = item
                                     updated.frequencyKHz = FrequencyInput.kilohertz(model.state.frequencyHz)
                                     updated.mode = nil
                                     model.updateQuickSet(updated)
+                                } label: {
+                                    Label("Save Frequency Only", systemImage: "bookmark")
                                 }
                             }
                         }
@@ -923,7 +818,10 @@ struct RadioView: View {
         }
         .padding(12)
         .frame(maxHeight: unfoldedLandscape && selectedTab == .log ? .infinity : nil, alignment: .top)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     @ViewBuilder
@@ -1102,7 +1000,10 @@ struct RadioView: View {
             }
         }
         .padding(12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
     }
 
     private func tuneButton(title: String, kind: TuneKind) -> some View {
@@ -1119,12 +1020,6 @@ struct RadioView: View {
         .controlSize(.small)
         .frame(maxWidth: .infinity)
         .disabled(!model.state.phase.hasOpenSession || model.state.isTransmitting)
-    }
-
-    private func applyFrequencyInput() {
-        frequencyFocused = false
-        guard let hz = FrequencyInput.hertz(fromKHz: frequencyText) else { return }
-        Task { await model.setFrequencyHz(hz) }
     }
 
     private var phaseColor: Color {

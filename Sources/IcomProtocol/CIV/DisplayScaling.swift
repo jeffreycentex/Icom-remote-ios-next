@@ -86,7 +86,7 @@ public enum PowerReadout {
 
 /// Locale-tolerant exact frequency parser and formatter with 1 Hz resolution.
 public enum FrequencyInput {
-    private static let maxFrequencyHz: UInt64 = 1_300_000_000
+    public static let maxFrequencyHz: UInt64 = 1_300_000_000
 
     public static func hertz(fromKHz text: String) -> UInt64? {
         parseScaled(text, fractionalDigits: 3)
@@ -102,6 +102,180 @@ public enum FrequencyInput {
 
     public static func megahertz(_ hz: UInt64) -> String {
         formatScaled(hz, scale: 1_000_000, width: 6)
+    }
+
+    /// Fixed-format kHz readout with 3 decimals and thousands grouping:
+    /// 10_000_000 Hz → "10,000.000", 7_074_500 Hz → "7,074.500".
+    public static func displayKHz(_ hz: UInt64) -> String {
+        let whole = hz / 1_000
+        let fraction = hz % 1_000
+        let fractionText = String(fraction)
+        let paddedFraction = fractionText.count < 3
+            ? String(repeating: "0", count: 3 - fractionText.count) + fractionText
+            : fractionText
+        return "\(groupThousands(whole)).\(paddedFraction)"
+    }
+
+    /// Compact range description in kHz, e.g. "30–74800 kHz".
+    public static func rangeText(minHz: UInt64, maxHz: UInt64) -> String {
+        "\(kilohertz(minHz))–\(kilohertz(maxHz)) kHz"
+    }
+
+    /// Moves to the next grid point of `step` in `direction` (+1 / −1).
+    /// Off-grid values snap to the next grid point in that direction;
+    /// on-grid values move one full step. Result is clamped to `minHz...maxHz`.
+    public static func step(
+        _ hz: UInt64,
+        by step: TuningStep,
+        direction: Int,
+        minHz: UInt64,
+        maxHz: UInt64
+    ) -> UInt64 {
+        let lower = min(minHz, maxHz)
+        let upper = max(minHz, maxHz)
+        let size = UInt64(max(1, step.rawValue))
+
+        let target: UInt64
+        if direction > 0 {
+            let floored = (hz / size) * size
+            let (next, overflow) = floored.addingReportingOverflow(size)
+            target = overflow ? upper : next
+        } else if direction < 0 {
+            let remainder = hz % size
+            let ceiled: UInt64
+            if remainder == 0 {
+                ceiled = hz
+            } else {
+                let (next, overflow) = hz.addingReportingOverflow(size - remainder)
+                ceiled = overflow ? upper : next
+            }
+            target = ceiled > size ? (ceiled - size) : 0
+        } else {
+            target = hz
+        }
+        return min(max(target, lower), upper)
+    }
+
+    /// Parses flexible user frequency input: "7074", "7074.5", "7,074.5",
+    /// "7.074 MHz", "7.074mhz", "7074 kHz", "7074000 Hz", plus comma-decimal
+    /// locales ("7074,5" when `decimalSeparator == ","`).
+    /// Returns whole Hz within `minHz...maxHz`, or `nil` if invalid or out of range.
+    public static func parseUserInput(
+        _ text: String,
+        minHz: UInt64 = 1,
+        maxHz: UInt64 = maxFrequencyHz,
+        decimalSeparator: String = Locale.current.decimalSeparator ?? "."
+    ) -> UInt64? {
+        let lower = min(minHz, maxHz)
+        let upper = max(minHz, maxHz)
+
+        var body = normalizedDecimal(text, decimalSeparator: decimalSeparator)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        let fractionalDigits: Int
+        if body.hasSuffix("mhz") {
+            fractionalDigits = 6
+            body.removeLast(3)
+        } else if body.hasSuffix("khz") {
+            fractionalDigits = 3
+            body.removeLast(3)
+        } else if body.hasSuffix("hz") {
+            fractionalDigits = 0
+            body.removeLast(2)
+        } else {
+            fractionalDigits = 3
+        }
+        body = body.trimmingCharacters(in: .whitespaces)
+
+        guard let hz = parsePlainDecimalToHz(body, fractionalDigits: fractionalDigits) else {
+            return nil
+        }
+        guard hz >= lower, hz <= upper else { return nil }
+        return hz
+    }
+
+    /// In comma-decimal locales, treat a lone comma (with no ".") as the decimal point.
+    private static func normalizedDecimal(_ text: String, decimalSeparator: String) -> String {
+        guard decimalSeparator == ",",
+              !text.contains("."),
+              text.filter({ $0 == "," }).count == 1 else {
+            return text
+        }
+        return text.replacingOccurrences(of: ",", with: ".")
+    }
+
+    /// Parses an unsigned decimal with optional thousands commas ("7,074.5")
+    /// into whole Hz, rounding half-away-from-zero if extra fractional digits exist.
+    private static func parsePlainDecimalToHz(_ text: String, fractionalDigits: Int) -> UInt64? {
+        guard !text.isEmpty else { return nil }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+
+        let integerPart = String(parts[0])
+        let fractionPart = parts.count == 2 ? String(parts[1]) : ""
+
+        guard fractionPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+
+        var integerDigits = integerPart
+        if integerPart.contains(",") {
+            let groups = integerPart.split(separator: ",", omittingEmptySubsequences: false)
+            guard let first = groups.first, (1...3).contains(first.count) else { return nil }
+            for group in groups.dropFirst() where group.count != 3 {
+                return nil
+            }
+            integerDigits = groups.joined()
+        }
+        guard integerDigits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        guard !integerDigits.isEmpty || !fractionPart.isEmpty else { return nil }
+
+        let wholeValue: UInt64
+        if integerDigits.isEmpty {
+            wholeValue = 0
+        } else {
+            guard let parsed = UInt64(integerDigits) else { return nil }
+            wholeValue = parsed
+        }
+
+        var scale: UInt64 = 1
+        for _ in 0..<fractionalDigits {
+            scale *= 10
+        }
+
+        let (scaledWhole, overflow1) = wholeValue.multipliedReportingOverflow(by: scale)
+        guard !overflow1 else { return nil }
+
+        let fracPrefix = String(fractionPart.prefix(fractionalDigits))
+        let paddedFrac = fracPrefix.padding(toLength: fractionalDigits, withPad: "0", startingAt: 0)
+        let fracValue = fractionalDigits > 0 ? (UInt64(paddedFrac) ?? 0) : 0
+
+        let roundUp: UInt64
+        if fractionPart.count > fractionalDigits,
+           let nextDigit = fractionPart.dropFirst(fractionalDigits).first,
+           let digitVal = nextDigit.wholeNumberValue,
+           digitVal >= 5 {
+            roundUp = 1
+        } else {
+            roundUp = 0
+        }
+
+        let (sum1, overflow2) = scaledWhole.addingReportingOverflow(fracValue)
+        guard !overflow2 else { return nil }
+        let (hz, overflow3) = sum1.addingReportingOverflow(roundUp)
+        guard !overflow3, hz > 0 else { return nil }
+        return hz
+    }
+
+    private static func groupThousands(_ value: UInt64) -> String {
+        let digits = Array(String(value))
+        var result = ""
+        for (index, digit) in digits.enumerated() {
+            if index > 0 && (digits.count - index) % 3 == 0 {
+                result.append(",")
+            }
+            result.append(digit)
+        }
+        return result
     }
 
     private static func parseScaled(_ text: String, fractionalDigits: Int) -> UInt64? {

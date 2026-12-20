@@ -15,9 +15,9 @@ The codebase enforces strict Swift 6 concurrency (`SWIFT_STRICT_CONCURRENCY = co
    - `RSBA1ClientActor`: Manages login (`0x80`/`0x60`), token acknowledgment/renewal/removal (`0x02`/`0x05`/`0x01`), 2-second CI-V silence watchdog (`0xC0` data-start recovery), 30-second audio stall watchdog, durable `RestoreStore` modulation/tune recovery, Low-Power/Powered/Auto antenna tuning, and an **actor-enforced PTT unlock gate (`isPTTArmed`)** with a 3-minute continuous transmit safety cutoff.
 
 3. **Reactive iOS 27.2 Presentation & Audio (`Sources/IcomAudio`, `App`, `Shared`, `RadioActivity`)**
-   - `AudioSessionController` & `IcomAudio`: Lock-free SPSC `SampleRing`, 48 kHz resampling, `-12...+6 dB` software TX microphone gain with peak/clipping feedback, iOS 27.2 typed audio interruption/resumption handling, Bluetooth HFP/A2DP, and RX-only AirPlay routing.
+   - `AudioSessionController` & `IcomAudio`: Playback-first `.playback` receive audio (seamlessly surviving screen lock, background listening, and orientation/fold changes) that promotes to `.playAndRecord` only when **Arm voice** is enabled; lock-free SPSC `SampleRing`, 48 kHz resampling, `-12...+6 dB` software TX microphone gain with peak/clipping feedback, iOS 27.2 typed audio interruption/resumption handling, Bluetooth HFP/A2DP, and RX-only AirPlay routing.
    - `RecordingCoordinator` & `WAVRecorder`: 48 kHz mono PCM16 WAV recording with security-scoped Files/iCloud Drive folder bookmarks, Live Activity Lock Screen / Dynamic Island status, and Siri/App Shortcuts.
-   - `RadioAppModel` & SwiftUI Views: Swift 6 `@Observable` / `@Bindable` adaptive UI supporting both the two-column iPhone Duo inner display and compact bottom-pinned outer/narrow layouts, with zero protocol logic in views.
+   - `RadioAppModel` & SwiftUI Views: Swift 6 `@Observable` / `@Bindable` adaptive UI supporting both the two-column iPhone Duo inner display and compact bottom-pinned outer/narrow layouts, with tap-to-edit `FrequencyDisplay` (unit-aware kHz/MHz/Hz parsing with per-radio bounds, grid-aligned repeat stepping, and direct step menu), configurable **Keep Screen Awake** in Connection Settings, and zero protocol logic in views.
 
 ## Safety & PTT Unlock Gate
 

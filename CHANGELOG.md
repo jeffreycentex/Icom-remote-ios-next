@@ -17,8 +17,13 @@ All notable changes to **Icom Remote Next** are documented in this file.
 - **Persisted pending recording exports:** `RecordingCoordinator` now persists `failedExports` filenames in `UserDefaults` across app restarts and prunes missing files on launch.
 
 ### Platform & UX
+- **Frequency display, inline tap-to-edit, and step controls:** Replaced the always-visible kHz text box with `FrequencyDisplay`: a fixed-format kHz readout with thousands grouping and 3 decimals (`14,074.000 kHz`), `.contentTransition(.numericText())`, tap-to-edit inline entry accepting kHz by default or `MHz` / `kHz` / `Hz` suffixes (validated against the active `IC-7300MK2` / `IC-705` frequency range), grid-aligned `−` / `+` repeat-step buttons with high-contrast Dark Mode styling and selection haptics, and a direct `Menu` picker for tuning step alongside the `VFO` badge.
+- **Keep Screen Awake setting:** Added a **Keep Screen Awake** toggle in Connection Settings (default On) that sets `UIApplication.shared.isIdleTimerDisabled` while connecting or connected in the foreground, and can be turned off for background listening with the screen locked.
+- **Playback-first audio & background/orientation stability:** `AudioSessionController` now runs in `.playback` (with valid empty options, avoiding `OSStatus -50`) while receive-only and only switches to `.playAndRecord` when **Arm voice** is enabled (dropping back to `.playback` on `.inactive` before `.background`). Eliminates `OSStatus 561017449` (`!pri`) errors and false disconnects on screen lock, orientation changes, and folds.
+- **Grouped card surfaces & Quick Tune polish:** Switched dashboard cards to iOS grouped backgrounds (`systemGroupedBackground` / `secondarySystemGroupedBackground`), added interactive scroll keyboard dismissal, and added SF Symbols to Quick Tune context menus.
 - **iOS 27.2 deployment target:** Bumped minimum iOS deployment target from `27.1` to `27.2` in `Package.swift` and `IcomRemote.xcodeproj`.
 - **PTT accessibility & haptics:** `HoldPTTButton` now provides tactile haptic feedback on key-down/key-up, button traits, and a default `.accessibilityAction` toggle for VoiceOver and Switch Control alongside the named transmit actions.
 
 ### Tests
+- Added unit tests for `FrequencyInput.displayKHz`, `rangeText`, `parseUserInput` (with `IC-7300MK2` / `IC-705` bounds), and grid-aligned `step`.
 - Added unit tests for `UDPStreamActor` mismatched `senderID` rejection and `CIVCommandEngine` early-reply capture during `send`.

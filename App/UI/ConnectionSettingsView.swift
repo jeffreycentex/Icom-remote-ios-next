@@ -196,6 +196,14 @@ struct ConnectionSettingsView: View {
                     }
                 }
 
+                Section {
+                    Toggle("Keep Screen Awake", isOn: $model.keepScreenAwake)
+                } header: {
+                    Text("Display")
+                } footer: {
+                    Text("Prevents auto-lock while connecting or connected. Turn off to let the screen lock while listening in the background.")
+                }
+
                 Section("Modulation Paths") {
                     let activeProfile = draft.profile
                     Toggle("Manage DATA MOD", isOn: Binding(

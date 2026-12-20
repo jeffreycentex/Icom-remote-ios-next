@@ -86,6 +86,7 @@ final class RadioAppModel {
     private static let powerSourceKey = "icom.ic705.powerSource"
     private static let txGainKey = "icom.audio.transmitGainDB"
     private static let tuningStepKey = "icom.vfo.tuningStepHz"
+    private static let keepScreenAwakeKey = "icom.display.keepScreenAwake"
     private static let manageDataModKey = "icom.mod.manageData"
     private static let manageVoiceModKey = "icom.mod.manageVoice"
     private static let restoreDataModKeyPrefix = "icom.mod.restoreData."
@@ -116,6 +117,12 @@ final class RadioAppModel {
     var tuningStep: TuningStep {
         didSet { defaults.set(tuningStep.rawValue, forKey: Self.tuningStepKey) }
     }
+    var keepScreenAwake: Bool {
+        didSet {
+            defaults.set(keepScreenAwake, forKey: Self.keepScreenAwakeKey)
+            syncIdleTimer()
+        }
+    }
     var transmitGainDB: Double {
         didSet {
             let clamped = min(max(transmitGainDB, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -133,6 +140,7 @@ final class RadioAppModel {
     }
 
     private(set) var sceneActive: Bool = true
+    private(set) var currentScenePhase: ScenePhase = .active
     private(set) var activeSessionID = UUID()
     private(set) var txRemainingSeconds: Int
     private(set) var micPeakLevel: Float = 0
@@ -141,7 +149,9 @@ final class RadioAppModel {
     private(set) var unreadErrorCount: Int = 0
     private(set) var logExportText: String = ""
     private(set) var activeErrorBanner: String?
+    private(set) var pendingFrequencyHz: UInt64?
 
+    @ObservationIgnored private var frequencyFlushTask: Task<Void, Never>?
     @ObservationIgnored private var activeCaptureGeneration: UUID?
     @ObservationIgnored private var consecutiveTxAudioSendFailures = 0
     @ObservationIgnored private var txCountdownTask: Task<Void, Never>?
@@ -155,6 +165,7 @@ final class RadioAppModel {
 
     var isArmed: Bool { state.isPTTArmed }
     var isReceiveMuted: Bool { audio.isReceiveMuted }
+    var displayedFrequencyHz: UInt64 { pendingFrequencyHz ?? state.frequencyHz }
 
     var canArmVoice: Bool {
         state.phase.hasOpenSession
@@ -207,6 +218,7 @@ final class RadioAppModel {
 
         let storedStep = defaults.integer(forKey: Self.tuningStepKey)
         self.tuningStep = TuningStep(rawValue: storedStep) ?? .khz1
+        self.keepScreenAwake = defaults.object(forKey: Self.keepScreenAwakeKey) as? Bool ?? true
 
         let storedGain = defaults.object(forKey: Self.txGainKey) as? Double ?? 0.0
         let clampedGain = min(max(storedGain, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -277,7 +289,7 @@ final class RadioAppModel {
             .voice,
             source: modulationRestoreTarget(for: .voice, profile: target.profile)
         )
-        await audio.start(foregroundActive: sceneActive)
+        await audio.start(playbackOnly: true)
         do {
             if wakeRadio {
                 try await client.wakeAndConnect(config: config)
@@ -297,6 +309,7 @@ final class RadioAppModel {
         await audio.stop()
         liveActivity.end()
         endBackgroundTask()
+        syncIdleTimer()
     }
 
     func powerOffRadio() async {
@@ -312,6 +325,7 @@ final class RadioAppModel {
         await audio.stop()
         liveActivity.end()
         endBackgroundTask()
+        syncIdleTimer()
     }
 
     func saveCredentials(_ connection: SavedConnection, asNewProfile: Bool = false) throws {
@@ -400,6 +414,9 @@ final class RadioAppModel {
     // MARK: - VFO, Presets & Step Tuning
 
     func setFrequencyHz(_ hz: UInt64) async {
+        pendingFrequencyHz = nil
+        frequencyFlushTask?.cancel()
+        frequencyFlushTask = nil
         do { try await client.setFrequencyHz(hz) }
         catch { reportActionError(error) }
     }
@@ -408,13 +425,44 @@ final class RadioAppModel {
         tuningStep = tuningStep.next
     }
 
-    func stepFrequency(direction: Int) async {
-        guard state.phase.hasOpenSession, state.frequencyHz > 0 else { return }
-        let delta = Int64(tuningStep.rawValue) * Int64(direction)
-        let minHz = Int64(savedConnection.profile.minFrequencyHz)
-        let maxHz = Int64(savedConnection.profile.maxFrequencyHz)
-        let nextHz = UInt64(min(max(Int64(state.frequencyHz) + delta, minHz), maxHz))
-        await setFrequencyHz(nextHz)
+    func stepFrequency(direction: Int) {
+        let baseHz = displayedFrequencyHz
+        guard state.phase.hasOpenSession, baseHz > 0 else { return }
+        let profile = savedConnection.profile
+        let nextHz = FrequencyInput.step(
+            baseHz,
+            by: tuningStep,
+            direction: direction,
+            minHz: profile.minFrequencyHz,
+            maxHz: profile.maxFrequencyHz
+        )
+        guard nextHz != baseHz else { return }
+        pendingFrequencyHz = nextHz
+        if frequencyFlushTask == nil {
+            frequencyFlushTask = Task { @MainActor [weak self] in
+                await self?.flushPendingFrequency()
+            }
+        }
+    }
+
+    private func flushPendingFrequency() async {
+        defer { frequencyFlushTask = nil }
+        while let target = pendingFrequencyHz {
+            guard !Task.isCancelled, state.phase.hasOpenSession else {
+                pendingFrequencyHz = nil
+                return
+            }
+            do {
+                try await client.setFrequencyHz(target)
+            } catch {
+                pendingFrequencyHz = nil
+                reportActionError(error)
+                return
+            }
+            if pendingFrequencyHz == target {
+                pendingFrequencyHz = nil
+            }
+        }
     }
 
     func applyQuickSet(_ item: QuickSet) async {
@@ -581,8 +629,21 @@ final class RadioAppModel {
                 appendLog(reason, isError: true)
                 return
             }
+            if audio.isPlaybackOnly {
+                await audio.start(playbackOnly: false)
+            }
+            guard audio.isRunning, !audio.isPlaybackOnly, audio.microphoneAvailable else {
+                let reason = pttAvailabilityHint ?? "Microphone audio session unavailable."
+                appendLog(reason, isError: true)
+                return
+            }
             do { try await client.setPTTArmed(true) }
-            catch { reportActionError(error) }
+            catch {
+                reportActionError(error)
+                if state.phase.hasOpenSession && !audio.isPlaybackOnly {
+                    await audio.start(playbackOnly: true)
+                }
+            }
         } else {
             await disarmAndStopTx(reason: "Disarmed")
         }
@@ -651,20 +712,22 @@ final class RadioAppModel {
     }
 
     func handleScenePhase(_ phase: ScenePhase) async {
+        currentScenePhase = phase
         let nowActive = (phase == .active)
         sceneActive = nowActive
+        syncIdleTimer()
         if !nowActive {
             await disarmAndStopTx(reason: "App inactive")
-            if phase == .background,
+            if phase == .inactive,
                state.phase.hasOpenSession,
-               !audio.isRunning || !audio.isPlaybackOnly {
-                await audio.start(foregroundActive: false)
+               audio.isRunning,
+               !audio.isPlaybackOnly {
+                await audio.start(playbackOnly: true)
             }
         } else {
             endBackgroundTask()
-            if state.phase.hasOpenSession,
-               !audio.isRunning || (audio.isPlaybackOnly && !audio.isAirPlayOutput) {
-                await audio.start(foregroundActive: true)
+            if state.phase.hasOpenSession, !audio.isRunning {
+                await audio.start(playbackOnly: !isArmed)
             }
         }
         syncLiveActivity()
@@ -695,6 +758,12 @@ final class RadioAppModel {
         }
         if state.isPTTArmed {
             try? await client.setPTTArmed(false)
+        }
+        if state.phase.hasOpenSession,
+           audio.isRunning,
+           !audio.isPlaybackOnly,
+           currentScenePhase != .background {
+            await audio.start(playbackOnly: true)
         }
     }
 
@@ -764,6 +833,11 @@ final class RadioAppModel {
         case .stateChanged(let newState):
             let wasOpen = state.phase.hasOpenSession
             state = newState
+            if !newState.phase.hasOpenSession {
+                pendingFrequencyHz = nil
+                frequencyFlushTask?.cancel()
+                frequencyFlushTask = nil
+            }
             if !newState.isTransmitting {
                 audio.stopCapture()
                 activeCaptureGeneration = nil
@@ -775,6 +849,7 @@ final class RadioAppModel {
             } else {
                 syncLiveActivity()
             }
+            syncIdleTimer()
         case .log(let message):
             appendLog(message, isError: false)
         case .error(let err):
@@ -794,32 +869,41 @@ final class RadioAppModel {
         switch event {
         case .activated:
             syncLiveActivity()
-        case .interrupted(let reason):
+        case .interrupted(let reason, let appWasSuspended):
             appendLog("Audio interrupted: \(reason)", isError: true)
             await disarmAndStopTx(reason: "Audio interrupted")
-            if !sceneActive && state.phase.hasOpenSession {
+            if appWasSuspended && currentScenePhase == .background && state.phase.hasOpenSession {
                 beginBackgroundDisconnect()
             }
         case .resumptionRecommended(let shouldResume):
             if shouldResume && state.phase.hasOpenSession {
                 endBackgroundTask()
-                await audio.start(foregroundActive: sceneActive)
+                if sceneActive || !audio.isRunning {
+                    await audio.start(playbackOnly: !isArmed || !sceneActive)
+                }
             }
         case .routeChanged(let reason, let routeDescription, _, _):
             appendLog("Audio route changed: \(routeDescription) (\(reason))", isError: false)
             await disarmAndStopTx(reason: "Audio route changed")
-            if state.phase.hasOpenSession {
-                await audio.start(foregroundActive: sceneActive)
+            if state.phase.hasOpenSession && (sceneActive || audio.isRunning) {
+                await audio.start(playbackOnly: !isArmed || !sceneActive)
             }
         case .configurationChanged, .mediaServicesReset:
             await disarmAndStopTx(reason: "Audio engine reset")
-            if state.phase.hasOpenSession {
-                await audio.start(foregroundActive: sceneActive)
+            if state.phase.hasOpenSession && (sceneActive || audio.isRunning) {
+                await audio.start(playbackOnly: !isArmed || !sceneActive)
             }
         case .error(let message):
             appendLog(message, isError: true)
             await disarmAndStopTx(reason: "Audio error")
         }
+    }
+
+    private func syncIdleTimer() {
+        let shouldKeepAwake = keepScreenAwake
+            && sceneActive
+            && (state.phase == .connecting || state.phase.hasOpenSession)
+        UIApplication.shared.isIdleTimerDisabled = shouldKeepAwake
     }
 
     private func beginBackgroundDisconnect() {

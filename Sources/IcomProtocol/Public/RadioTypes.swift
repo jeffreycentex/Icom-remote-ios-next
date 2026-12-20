@@ -239,7 +239,7 @@ public enum PreampMode: UInt8, Codable, CaseIterable, Sendable {
     }
 }
 
-public enum TuningStep: Int, Codable, CaseIterable, Sendable {
+public enum TuningStep: Int, Codable, CaseIterable, Identifiable, Sendable {
     case hz100 = 100
     case hz500 = 500
     case khz1 = 1_000
@@ -247,6 +247,8 @@ public enum TuningStep: Int, Codable, CaseIterable, Sendable {
     case khz5 = 5_000
     case khz12_5 = 12_500
     case khz25 = 25_000
+
+    public var id: Int { rawValue }
 
     public var label: String {
         switch self {
