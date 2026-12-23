@@ -18,7 +18,9 @@ struct RSBA1ClientTests {
         maxTransmitDuration: Duration = .seconds(30),
         civRetryInterval: Duration = .milliseconds(30),
         toneTuneDuration: Duration = .milliseconds(60),
-        autoTuneTimeout: Duration = .milliseconds(400)
+        autoTuneTimeout: Duration = .milliseconds(400),
+        linkLossTimeout: Duration = .seconds(30),
+        transmitLinkLossTimeout: Duration = .seconds(30)
     ) -> RSBA1TimingConfig {
         RSBA1TimingConfig(
             loginTimeout: loginTimeout,
@@ -32,6 +34,8 @@ struct RSBA1ClientTests {
             civRetryInterval: civRetryInterval,
             toneTuneDuration: toneTuneDuration,
             autoTuneTimeout: autoTuneTimeout,
+            linkLossTimeout: linkLossTimeout,
+            transmitLinkLossTimeout: transmitLinkLossTimeout,
             streamConfigProvider: { kind in
                 UDPStreamConfig(
                     kind: kind,
@@ -877,6 +881,265 @@ struct RSBA1ClientTests {
         #expect(await radio705.filter == 3)
         await client705.disconnect()
     }
+
+    @Test("disconnectForTermination immediately sends unkey, CI-V close, token remove, and UDP disconnects")
+    func disconnectForTerminationSendsAllTeardownPackets() async throws {
+        let radio = SimulatedRSBA1Radio(dropUnkeyReplies: true)
+        await radio.installHooks()
+        let client = RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming()
+        )
+        try await client.connect(config: makeConfig())
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+
+        // Even when CI-V replies are dropped, disconnectForTermination must not stall and must
+        // immediately emit unkey, CI-V close, token remove, and disconnect packets on all 3 streams.
+        await client.disconnectForTermination()
+
+        let civCommands = await radio.capturedCIVCommands
+        #expect(civCommands.contains([0x1C, 0x00, 0x00]))
+        let civOpenClose = await radio.capturedCIVOpenClose
+        #expect(civOpenClose.contains { $0.isClose })
+        let tokenMagics = await radio.capturedTokenMagics
+        #expect(tokenMagics.contains(RSBA1Constants.tokenRemoveMagic))
+        #expect(await radio.capturedAudioDisconnects >= 1)
+        #expect(await radio.capturedCIVDisconnects >= 1)
+        #expect(await radio.capturedControlDisconnects >= 1)
+    }
+}
+
+// MARK: - Transmit safety & link loss
+
+extension RSBA1ClientTests {
+    private func makeClient(
+        _ radio: SimulatedRSBA1Radio,
+        timing: RSBA1TimingConfig,
+        store: RestoreStore? = nil
+    ) async -> RSBA1ClientActor {
+        await radio.installHooks()
+        return RSBA1ClientActor(
+            socketFactory: { radio.nextSocketSync() },
+            restoreStore: store ?? makeTempStore(),
+            timing: timing
+        )
+    }
+
+    private func eventually(_ condition: () async -> Bool) async -> Bool {
+        for _ in 0..<200 {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    @Test("Releasing or disarming PTT before key-down is confirmed never leaves the radio keyed", arguments: [true, false])
+    func releaseDuringKeyDown(release: Bool) async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming(civRetryInterval: .milliseconds(500)))
+        try await client.connect(config: makeConfig())
+        try await client.setPTTArmed(true)
+        await radio.setKeyDownReplyDelay(.milliseconds(120))
+
+        let start = Task { try await client.startPTT() }
+        #expect(await eventually { await radio.isTransmitting })
+        if release {
+            await client.stopPTT(reason: "Released", forceRadioUnkey: false)
+        } else {
+            try await client.setPTTArmed(false)
+        }
+        await #expect(throws: RadioClientError.cancelled) { try await start.value }
+
+        #expect(await radio.isTransmitting == false)
+        #expect(await client.currentState().isTransmitting == false)
+        #expect(await client.currentState().phase == .ready)
+
+        // The next press works normally.
+        await radio.setKeyDownReplyDelay(.zero)
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+        #expect(await radio.isTransmitting)
+        await client.disconnect()
+        #expect(await radio.isTransmitting == false)
+    }
+
+    @Test("A lost key-down reply unkeys the radio")
+    func lostKeyDownReplyUnkeys() async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming())
+        try await client.connect(config: makeConfig())
+        try await client.setPTTArmed(true)
+        await radio.setDropKeyDownReplies(true)
+
+        await #expect(throws: RadioClientError.self) { try await client.startPTT() }
+        #expect(await radio.isTransmitting == false)
+        #expect(await client.currentState().transmitUncertain == false)
+        await client.disconnect()
+    }
+
+    @Test("An uncertain transmitter is released and cleared by polling once the radio answers")
+    func uncertainTransmitRecovers() async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming(statusPollInterval: .milliseconds(30), txMeterPollInterval: .milliseconds(30)))
+        try await client.connect(config: makeConfig())
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+        await radio.setOffline(true)
+        await client.stopPTT(reason: "Released", forceRadioUnkey: false)
+        #expect(await client.currentState().transmitUncertain)
+        #expect(await radio.isTransmitting)
+
+        await radio.setOffline(false)
+        #expect(await eventually { await client.currentState().transmitUncertain == false })
+        #expect(await radio.isTransmitting == false)
+        await client.disconnect()
+    }
+
+    @Test("Low-power tune keeps its journal when the link drops, then restores it")
+    func tuneJournalSurvivesLinkLoss() async throws {
+        let radio = SimulatedRSBA1Radio(initialPowerRaw: 200)
+        let store = makeTempStore()
+        let client = await makeClient(
+            radio,
+            timing: makeTiming(statusPollInterval: .milliseconds(30), txMeterPollInterval: .milliseconds(30), toneTuneDuration: .milliseconds(400)),
+            store: store
+        )
+        try await client.connect(config: makeConfig())
+        let tune = Task { try await client.runTune(.lowPower) }
+        #expect(await eventually { await client.currentState().isTransmitting })
+        await radio.setOffline(true)
+        _ = try? await tune.value
+
+        #expect(await client.currentState().tuneRestorePending)
+        #expect(await client.currentState().transmitUncertain)
+        #expect(try store.load().keys.contains { $0.hasSuffix("TUNE_POWER") })
+        #expect(await radio.rfPowerRaw == 38)
+
+        await radio.setOffline(false)
+        #expect(await eventually { await client.currentState().tuneRestorePending == false })
+        #expect(await radio.rfPowerRaw == 200)
+        #expect(await radio.modeCode == RadioMode.usb.civCode)
+        #expect(await radio.isTransmitting == false)
+        #expect(try !store.load().keys.contains { $0.contains("TUNE_") })
+        await client.disconnect()
+    }
+
+    @Test("A silent radio ends the session with linkLost")
+    func silentRadioIsDeclaredLost() async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(
+            radio,
+            timing: makeTiming(statusPollInterval: .milliseconds(20), linkLossTimeout: .milliseconds(200))
+        )
+        try await client.connect(config: makeConfig())
+        // Traffic keeps it alive well past the timeout.
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(await client.currentState().phase == .ready)
+
+        await radio.setOffline(true)
+        var sawLinkLost = false
+        for await event in client.events {
+            if case .linkLost = event { sawLinkLost = true; break }
+        }
+        #expect(sawLinkLost)
+        #expect(await client.currentState().phase == .disconnected)
+    }
+
+    @Test("Connecting to a radio left transmitting by a dead session unkeys it and stays disarmed")
+    func reconnectUnkeys() async throws {
+        // The mock serves one session, so a second one stands in for the same radio, still keyed.
+        let before = SimulatedRSBA1Radio()
+        let after = SimulatedRSBA1Radio()
+        await before.installHooks()
+        await after.installHooks()
+        await after.setTransmitting(true)
+        let sockets = SocketQueue()
+        for radio in [before, after] {
+            sockets.enqueue((0..<3).map { _ in radio.nextSocketSync() })
+        }
+        let client = RSBA1ClientActor(
+            socketFactory: { sockets.dequeue() },
+            restoreStore: makeTempStore(),
+            timing: makeTiming(linkLossTimeout: .milliseconds(200))
+        )
+        try await client.connect(config: makeConfig())
+        try await client.setPTTArmed(true)
+        try await client.startPTT()
+        await before.setOffline(true)
+        #expect(await eventually { await client.currentState().phase == .disconnected })
+
+        try await client.connect(config: makeConfig())
+        #expect(await after.isTransmitting == false)
+        #expect(await client.currentState().phase == .ready)
+        #expect(await client.currentState().isPTTArmed == false)
+        await client.disconnect()
+    }
+
+    @Test("A silent link is dropped sooner while transmitting than while receiving", arguments: [true, false])
+    func transmitLinkLossIsFaster(transmitting: Bool) async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming(transmitLinkLossTimeout: .milliseconds(200)))
+        try await client.connect(config: makeConfig())
+        if transmitting {
+            try await client.setPTTArmed(true)
+            try await client.startPTT()
+        }
+        await radio.setOffline(true)
+        if transmitting {
+            #expect(await eventually { await client.currentState().phase == .disconnected })
+        } else {
+            try await Task.sleep(for: .seconds(1))
+            #expect(await client.currentState().phase == .ready)
+        }
+        await client.disconnect()
+    }
+
+    @Test("Cancelling a connect leaves the client disconnected, not failed")
+    func cancelledConnectIsClean() async throws {
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming())
+        await radio.setOffline(true)
+        let connect = Task { try await client.connect(config: makeConfig()) }
+        try await Task.sleep(for: .milliseconds(30))
+        await client.disconnect()
+        await #expect(throws: RadioClientError.cancelled) { try await connect.value }
+        #expect(await client.currentState().phase == .disconnected)
+    }
+
+    @Test("Tuning is limited to published receive coverage")
+    func receiveCoverage() async throws {
+        let ic705 = RadioProfile.ic705
+        #expect(ic705.canReceive(199_999_999))
+        #expect(!ic705.canReceive(200_000_000))
+        #expect(!ic705.canReceive(399_999_999))
+        #expect(ic705.canReceive(470_000_000))
+        #expect(!RadioProfile.ic7300mk2.canReceive(144_200_000))
+        #expect(ic705.receiveRangeText == "0.03–199.999999, 400–470 MHz")
+        #expect(ic705.step(199_975_000, by: .khz25, direction: 1) == 400_000_000)
+        #expect(ic705.step(400_000_000, by: .khz25, direction: -1) == 199_975_000)
+        #expect(ic705.step(470_000_000, by: .khz25, direction: 1) == 470_000_000)
+        #expect(FrequencyInput.displayMHz(7_074_500) == "7.074500")
+        #expect(FrequencyInput.displayMHz(0) == "0.000000")
+
+        let radio = SimulatedRSBA1Radio(advertisedName: "IC-705", advertisedCIVAddress: 0xA4)
+        let client = await makeClient(radio, timing: makeTiming())
+        try await client.connect(config: makeConfig(profile: .ic705))
+        await #expect(throws: RadioClientError.self) { try await client.setFrequencyHz(300_000_000) }
+        #expect(await radio.frequencyHz == 7_074_000)
+        await client.disconnect()
+    }
+
+    @Test("A corrupt restore journal is set aside instead of blocking connects")
+    func corruptJournal() throws {
+        let store = makeTempStore()
+        try store.record(1, for: "a")
+        try Data("not json".utf8).write(to: store.url)
+        #expect(try store.load().isEmpty)
+        try store.record(2, for: "b")
+        #expect(try store.load() == ["b": 2])
+    }
 }
 
 // MARK: - Simulated RS-BA1 Radio Harness
@@ -920,6 +1183,9 @@ private actor SimulatedRSBA1Radio {
     var ovfByte: UInt8 = 0x00
     var isPoweredOn: Bool
     var civDroppedUntilRehandshake = false
+    private var isOffline = false
+    private var dropKeyDownReplies = false
+    private var keyDownReplyDelay: Duration = .zero
     var isTransmitting = false
     var tunerState: UInt8 = 0
     var dataModValue: UInt8
@@ -992,6 +1258,11 @@ private actor SimulatedRSBA1Radio {
         socketQueue.dequeue()
     }
 
+    func setTransmitting(_ transmitting: Bool) { isTransmitting = transmitting }
+    func setOffline(_ offline: Bool) { isOffline = offline }
+    func setDropKeyDownReplies(_ drop: Bool) { dropKeyDownReplies = drop }
+    func setKeyDownReplyDelay(_ delay: Duration) { keyDownReplyDelay = delay }
+
     func simulateCIVSessionDrop() {
         civDroppedUntilRehandshake = true
         civSeq = 1
@@ -1033,6 +1304,7 @@ private actor SimulatedRSBA1Radio {
     }
 
     private func handleControlSend(_ pkt: Data) async {
+        guard !isOffline else { return }
         guard pkt.count >= RSBA1Constants.controlSize else { return }
         let type = pkt.readU16LE(at: 4)
         let clientSID = pkt.readU32BE(at: 8)
@@ -1143,6 +1415,7 @@ private actor SimulatedRSBA1Radio {
     }
 
     private func handleCIVSend(_ pkt: Data) async {
+        guard !isOffline else { return }
         guard pkt.count >= RSBA1Constants.controlSize else { return }
         let type = pkt.readU16LE(at: 4)
         let clientSID = pkt.readU32BE(at: 8)
@@ -1175,7 +1448,12 @@ private actor SimulatedRSBA1Radio {
         {
             let cmd = Array(civBytes.dropFirst(4).dropLast())
             capturedCIVCommands.append(cmd)
-            if let replyPayload = processCIVCommand(cmd) {
+            let reply = processCIVCommand(cmd)
+            if cmd == [0x1C, 0x00, 0x01] {
+                if dropKeyDownReplies { return }
+                if keyDownReplyDelay > .zero { try? await Task.sleep(for: keyDownReplyDelay) }
+            }
+            if let replyPayload = reply {
                 let encodedReply = CIVCodec.encode(command: replyPayload, radioAddress: 0xE0, controllerAddress: advertisedCIVAddress)
                 let seq = nextCIVSeq()
                 var replyPkt = RSBA1Packet.civData(
@@ -1191,6 +1469,7 @@ private actor SimulatedRSBA1Radio {
     }
 
     private func handleAudioSend(_ pkt: Data) async {
+        guard !isOffline else { return }
         guard pkt.count >= RSBA1Constants.controlSize else { return }
         let type = pkt.readU16LE(at: 4)
         let clientSID = pkt.readU32BE(at: 8)

@@ -78,8 +78,8 @@ struct RadioView: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                            VStack(spacing: 10) {
-                                metersCard(compact: false)
+                            VStack(spacing: 8) {
+                                metersCard(compact: true)
                                 quickTuneAndLogCard(unfoldedLandscape: true)
                                 if selectedTab == .quickTune {
                                     Spacer(minLength: 0)
@@ -160,6 +160,21 @@ struct RadioView: View {
             sliderRFGainPercent = Double(model.state.rfGainPercent)
             sliderNBLevelPercent = Double(model.state.noiseBlankerLevelPercent)
             sliderNRLevelPercent = Double(model.state.noiseReductionLevelPercent)
+            #if DEBUG
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("-screenshotLandscape") {
+                if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+                }
+            }
+            if args.contains("-screenshotSettings") || args.contains("-screenshotSettingsBottom") {
+                showingSettings = true
+            } else if args.contains("-screenshotVFO") {
+                showingVFOPopover = true
+            } else if args.contains("-screenshotRecording") {
+                showingRecording = true
+            }
+            #endif
         }
         .onChange(of: model.state.rfPowerPercent) { _, newPct in
             if !isDraggingPower { sliderPowerPercent = Double(newPct) }
@@ -201,7 +216,7 @@ struct RadioView: View {
         .sheet(item: $editingQuickSet) { item in
             QuickSetEditorSheet(
                 item: item,
-                supportedModes: model.savedConnection.profile.supportedModes
+                profile: model.radioProfile
             ) { updated in
                 model.updateQuickSet(updated)
             }
@@ -288,7 +303,7 @@ struct RadioView: View {
         } label: {
             Image(systemName: "gearshape")
         }
-        .accessibilityLabel("Connection Settings")
+        .accessibilityLabel("Settings")
     }
 
     private var remotePowerButton: some View {
@@ -314,16 +329,20 @@ struct RadioView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(.green)
-                .disabled(model.state.phase == .connecting)
+                .disabled(model.isConnecting || model.state.phase == .disconnecting)
                 .accessibilityLabel("Wake Radio and Connect")
             }
         }
     }
 
     private var connectToggleButton: some View {
-        Button(model.state.phase.hasOpenSession ? "Disconnect" : "Connect") {
+        let title = if model.state.phase == .disconnecting { "Disconnecting…" }
+            else if model.state.phase.hasOpenSession { "Disconnect" }
+            else if model.isConnecting { "Cancel" }
+            else { "Connect" }
+        return Button(title) {
             Task {
-                if model.state.phase.hasOpenSession || model.state.phase == .connecting {
+                if model.isSessionActive {
                     await model.disconnect()
                 } else if model.savedConnection.host.isEmpty {
                     model.disarmForUIInteraction(reason: "Settings opened")
@@ -335,7 +354,8 @@ struct RadioView: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
-        .tint(model.state.phase.hasOpenSession ? .red : .accentColor)
+        .tint(model.isSessionActive ? .red : .accentColor)
+        .disabled(model.state.phase == .disconnecting)
     }
 
     private var wideHeaderBar: some View {
@@ -349,10 +369,13 @@ struct RadioView: View {
                 .fill(phaseColor)
                 .frame(width: 9, height: 9)
 
-            Text(model.activeErrorBanner ?? model.state.statusMessage)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(model.activeErrorBanner != nil ? .red : .primary)
-                .lineLimit(1)
+            if let error = model.activeErrorBanner {
+                errorBanner(error, lineLimit: 1)
+            } else {
+                Text(model.statusText)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
 
             Spacer(minLength: 4)
 
@@ -387,6 +410,25 @@ struct RadioView: View {
         )
     }
 
+    private func errorBanner(_ message: String, lineLimit: Int? = nil) -> some View {
+        Button {
+            model.clearErrorBanner()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(message)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(lineLimit)
+                Image(systemName: "xmark.circle.fill")
+            }
+            .font(.caption)
+            .foregroundStyle(.red)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Error: \(message)")
+        .accessibilityHint("Dismisses this message")
+    }
+
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -394,7 +436,7 @@ struct RadioView: View {
                     Circle()
                         .fill(phaseColor)
                         .frame(width: 10, height: 10)
-                    Text(model.state.statusMessage)
+                    Text(model.statusText)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -409,9 +451,7 @@ struct RadioView: View {
             }
 
             if let error = model.activeErrorBanner {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                errorBanner(error)
             }
         }
         .padding(12)
@@ -423,7 +463,7 @@ struct RadioView: View {
 
     private func frequencyAndModeCard(unfoldedLandscape: Bool) -> some View {
         let enabled = model.state.phase.hasOpenSession
-        let profile = model.savedConnection.profile
+        let profile = model.radioProfile
         let supportsP2 = profile.supportsPreamp2(atFrequencyHz: model.state.frequencyHz)
         let preampActive = model.state.preamp != .off
 
@@ -615,7 +655,7 @@ struct RadioView: View {
 
     private func rfPowerAndGainCard(singleRowToggle: Bool) -> some View {
         let enabled = model.state.phase.hasOpenSession
-        let profile = model.savedConnection.profile
+        let profile = model.radioProfile
         let maxW = PowerReadout.maximumWatts(
             profile: profile,
             mode: model.state.mode,
@@ -740,7 +780,8 @@ struct RadioView: View {
                 tint: swrFrac > 0.5 ? .red : .orange
             )
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, compact ? 9 : 12)
         .background(
             Color(.secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -748,11 +789,12 @@ struct RadioView: View {
     }
 
     private func quickTuneAndLogCard(unfoldedLandscape: Bool) -> some View {
+        let gridSpacing: CGFloat = unfoldedLandscape ? 5 : 8
         let gridColumns = unfoldedLandscape
-            ? Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
-            : [GridItem(.adaptive(minimum: 94), spacing: 8)]
+            ? Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: 3)
+            : [GridItem(.adaptive(minimum: 94), spacing: gridSpacing)]
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: unfoldedLandscape ? 8 : 10) {
             HStack {
                 Picker("Panel", selection: $selectedTab) {
                     Text("Quick Tune").tag(DashboardTab.quickTune)
@@ -771,13 +813,15 @@ struct RadioView: View {
             }
 
             if selectedTab == .quickTune {
-                LazyVGrid(columns: gridColumns, spacing: 8) {
+                let enabled = model.state.phase.hasOpenSession
+                LazyVGrid(columns: gridColumns, spacing: gridSpacing) {
                     ForEach(model.quickSets) { item in
                         let isActive = model.isQuickSetActive(item)
+                        let canTune = enabled && model.canTune(item)
                         Button {
                             Task { await model.applyQuickSet(item) }
                         } label: {
-                            VStack(spacing: 2) {
+                            VStack(spacing: unfoldedLandscape ? 1 : 2) {
                                 Text(item.label)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
@@ -788,14 +832,15 @@ struct RadioView: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, unfoldedLandscape ? 5 : 6)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(isActive ? .accentColor : .secondary.opacity(0.18))
-                        .foregroundStyle(isActive ? .white : .primary)
-                        .controlSize(.small)
-                        .disabled(!model.state.phase.hasOpenSession)
+                        .buttonStyle(QuickTuneButtonStyle(
+                            isActive: isActive,
+                            isEnabled: canTune,
+                            compact: unfoldedLandscape
+                        ))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .disabled(!canTune)
+                        .accessibilityHint(enabled && !canTune ? "Not available on the \(model.radioProfile.name)" : "")
                         .contextMenu {
                             Button {
                                 editingQuickSet = item
@@ -834,7 +879,8 @@ struct RadioView: View {
                 logEntriesContent
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, unfoldedLandscape ? 10 : 12)
         .frame(maxHeight: unfoldedLandscape && selectedTab == .log ? .infinity : nil, alignment: .top)
         .background(
             Color(.secondarySystemGroupedBackground),
@@ -895,9 +941,9 @@ struct RadioView: View {
                 Spacer(minLength: 6)
 
                 HStack(spacing: 6) {
-                    tuneButton(title: "Low Power", kind: .lowPower)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if model.savedConnection.profile.supportsToneTuning {
+                    if model.radioProfile.supportsToneTuning {
+                        tuneButton(title: "Low Power", kind: .lowPower)
+                            .fixedSize(horizontal: true, vertical: false)
                         tuneButton(title: "Powered", kind: .powered)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -1003,8 +1049,8 @@ struct RadioView: View {
             }
 
             HStack(spacing: 8) {
-                tuneButton(title: "Low Power", kind: .lowPower)
-                if model.savedConnection.profile.supportsToneTuning {
+                if model.radioProfile.supportsToneTuning {
+                    tuneButton(title: "Low Power", kind: .lowPower)
                     tuneButton(title: "Powered", kind: .powered)
                 }
                 tuneButton(title: "Auto Tune", kind: .auto)
@@ -1027,7 +1073,7 @@ struct RadioView: View {
     }
 
     private func tuneButton(title: String, kind: TuneKind) -> some View {
-        let canTune = model.state.phase.hasOpenSession && !model.state.isTransmitting
+        let canTune = model.state.phase.hasOpenSession && (model.state.isTuning || !model.state.isTransmitting)
         return Button {
             Task {
                 if model.state.isTuning {
@@ -1235,6 +1281,8 @@ private struct HoldPTTButton: View {
     let onStop: () -> Void
 
     @State private var pressed = false
+    /// Resets even when the system cancels the touch, which `onEnded` doesn't report.
+    @GestureState private var isTouching = false
 
     var body: some View {
         Text(isTransmitting ? "Transmitting…" : (isArmed ? "Hold to Talk" : "PTT Locked"))
@@ -1246,17 +1294,17 @@ private struct HoldPTTButton: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard enabled, !pressed else { return }
-                        pressed = true
-                        onStart()
-                    }
-                    .onEnded { _ in
-                        guard pressed else { return }
-                        pressed = false
-                        onStop()
-                    }
+                    .updating($isTouching) { _, touching, _ in touching = true }
             )
+            .onChange(of: isTouching) { _, touching in
+                if touching, enabled {
+                    pressed = true
+                    onStart()
+                } else if !touching {
+                    release()
+                }
+            }
+            .onDisappear(perform: release)
             .sensoryFeedback(.impact(weight: .medium), trigger: isTransmitting)
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
@@ -1275,6 +1323,12 @@ private struct HoldPTTButton: View {
             .accessibilityAction(named: "Stop Transmit") {
                 onStop()
             }
+    }
+
+    private func release() {
+        guard pressed else { return }
+        pressed = false
+        onStop()
     }
 
     private var buttonColor: Color {
@@ -1317,6 +1371,32 @@ private struct MeterBarRow: View {
     }
 }
 
+private struct QuickTuneButtonStyle: ButtonStyle {
+    let isActive: Bool
+    let isEnabled: Bool
+    let compact: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, compact ? 6 : 8)
+            .padding(.vertical, compact ? 4 : 7)
+            .frame(maxWidth: .infinity)
+            .background(
+                backgroundColor(isPressed: configuration.isPressed),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .foregroundStyle(isActive ? .white : .primary)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.78 : 1.0) : 0.45)
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isActive {
+            return .accentColor
+        }
+        return Color.secondary.opacity(isPressed ? 0.28 : 0.18)
+    }
+}
+
 private struct QuickSetEditorSheet: View {
     @State private var label: String
     @State private var frequencyKHz: String
@@ -1327,12 +1407,14 @@ private struct QuickSetEditorSheet: View {
 
     private let itemID: Int
     private let availableModes: [RadioMode]
+    private let profile: RadioProfile
     private let onSave: (QuickSet) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    init(item: QuickSet, supportedModes: [RadioMode], onSave: @escaping (QuickSet) -> Void) {
+    init(item: QuickSet, profile: RadioProfile, onSave: @escaping (QuickSet) -> Void) {
         self.itemID = item.id
-        var modes = supportedModes
+        self.profile = profile
+        var modes = profile.supportedModes
         if let existing = item.mode, !modes.contains(existing) {
             modes.append(existing)
         }
@@ -1346,6 +1428,10 @@ private struct QuickSetEditorSheet: View {
         self.onSave = onSave
     }
 
+    private var isReceivable: Bool {
+        FrequencyInput.hertz(fromKHz: frequencyKHz).map(profile.canReceive) ?? false
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -1353,6 +1439,11 @@ private struct QuickSetEditorSheet: View {
                     TextField("Label", text: $label)
                     TextField("Frequency (kHz)", text: $frequencyKHz)
                         .keyboardType(.decimalPad)
+                    if !isReceivable {
+                        Text("The \(profile.name) receives \(profile.receiveRangeText).")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 Section("Operating Mode Recall") {
@@ -1399,7 +1490,7 @@ private struct QuickSetEditorSheet: View {
                         )
                         dismiss()
                     }
-                    .disabled(FrequencyInput.hertz(fromKHz: frequencyKHz) == nil)
+                    .disabled(!isReceivable)
                 }
             }
         }

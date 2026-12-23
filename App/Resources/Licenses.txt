@@ -1,3 +1,11 @@
+# App license
+
+Copyright (c) 2026 Jeff Randow. Copies of this app obtained from Apple's App
+Store are licensed under Apple's Standard EULA
+(https://www.apple.com/legal/internet-services/itunes/dev/stdeula/). The source
+code is available separately under GPL-3.0-or-later, reproduced below, at
+https://github.com/jeffreycentex/Icom-remote-ios-next.
+
 # Source provenance
 
 This native implementation translates the radio protocol and session behavior
@@ -39,6 +47,11 @@ SOFTWARE.
 ```
 
 The passcode algorithm is credited by kappanhang to W6EL.
+
+## wfview
+
+[wfview](https://wfview.org) (GPL-3.0) was used as a reference to validate
+protocol behavior. No wfview code is included.
 
 
 No third-party modem implementation is included.

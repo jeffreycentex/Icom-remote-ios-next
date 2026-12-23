@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 
-/// Minimal datagram socket abstraction supporting pre-bound local UDP ports (per wfview icomUdpHandler)
+/// Minimal datagram socket abstraction supporting pre-bound local UDP ports (validated against wfview)
 /// and deterministic mock injection for unit testing without hardware or network sockets.
 public protocol UDPDatagramSocket: Sendable {
     var localPort: UInt16 { get async }

@@ -7,3 +7,10 @@ xcuserdata/
 *.xcarchive
 *.ipa
 *.xcresult
+
+# Local audit scratch files
+.all_files.txt
+.audit_files.txt
+.audit_notes.md
+.scan1.txt
+sec.txt

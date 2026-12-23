@@ -611,7 +611,7 @@ struct CIVEngineTests {
         #expect(FrequencyInput.step(ic7300Max, by: .khz25, direction: 1, minHz: ic7300Min, maxHz: ic7300Max) == ic7300Max)
     }
 
-    @Test("CTCSS 3-byte BCD tone encoding and decoding matches wfview wire format")
+    @Test("CTCSS 3-byte BCD tone encoding and decoding matches the Icom wire format")
     func ctcssToneRoundTrip() {
         let pl88_5 = CIVCodec.encodeCTCSSTenths(885)
         #expect(pl88_5 == [0x00, 0x08, 0x85])

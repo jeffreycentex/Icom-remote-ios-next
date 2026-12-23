@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import Foundation
 
-/// Shared RS-BA1 wire constants from wfview `include/packettypes.h` and kappanhang.
+/// Shared RS-BA1 wire constants, ported from kappanhang and validated against wfview.
 public enum RSBA1Constants {
     public static let controlSize = 0x10           // 16 bytes
     public static let watchdogSize = 0x14          // 20 bytes
@@ -33,11 +33,11 @@ public enum RSBA1Constants {
     public static let streamRequestMagic: UInt8 = 0x03
     public static let tokenRenewMagic: UInt8 = 0x05
 
-    // Audio split constants (kappanhang audiostream.go / wfview icomudpaudio.cpp)
+    // Audio split constants (kappanhang audiostream.go; validated against wfview)
     public static let txPCMFrameBytes = 1920       // 20 ms @ 48 kHz mono Int16LE (960 samples)
     public static let maxAudioPayloadBytes = 1364  // Part 1 = 1364 bytes, Part 2 = 556 bytes
 
-    /// Deterministic local endpoint ID per wfview icomudpbase.cpp & kappanhang streamcommon.go:
+    /// Deterministic local endpoint ID per kappanhang streamcommon.go, validated against wfview:
     /// `(localIPv4_low16 << 16) | localPort`
     public static func makeLocalSID(ipv4: UInt32, port: UInt16) -> UInt32 {
         ((ipv4 & 0xFFFF) << 16) | UInt32(port)

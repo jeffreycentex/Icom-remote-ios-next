@@ -110,7 +110,10 @@ struct ConnectionStore: Sendable {
         self.account = account
     }
 
-    func loadCatalog() -> SavedConnectionCatalog {
+    /// Returns an empty catalog only when nothing is stored. Throws when the item exists but can't be
+    /// read (for example, the app was launched by Siri while the phone was locked), so that callers
+    /// never mistake that for "no radios" and overwrite it.
+    func loadCatalog() throws -> SavedConnectionCatalog {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -121,8 +124,11 @@ struct ConnectionStore: Sendable {
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
+        if status == errSecItemNotFound {
             return SavedConnectionCatalog()
+        }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw ConnectionStoreError.keychainStatus(status)
         }
 
         if var catalog = try? JSONDecoder().decode(SavedConnectionCatalog.self, from: data) {
@@ -151,6 +157,8 @@ struct ConnectionStore: Sendable {
             return SavedConnectionCatalog(activeConnection: legacy)
         }
 
+        // Written by a newer version, or damaged. Keep a copy before anything replaces it.
+        try ConnectionStore(service: service, account: account + ".unreadable").write(data)
         return SavedConnectionCatalog()
     }
 
@@ -195,7 +203,10 @@ struct ConnectionStore: Sendable {
         guard let data = try? JSONEncoder().encode(catalog) else {
             throw ConnectionStoreError.encodingFailed
         }
+        try write(data)
+    }
 
+    private func write(_ data: Data) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -224,6 +235,11 @@ struct ConnectionStore: Sendable {
     }
 
     func clear() throws {
+        try delete(account: account)
+        try delete(account: account + ".unreadable")
+    }
+
+    private func delete(account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

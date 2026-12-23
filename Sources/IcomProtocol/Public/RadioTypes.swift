@@ -19,13 +19,38 @@ public enum RadioProfile: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    public var minFrequencyHz: UInt64 { 30_000 }
-
-    public var maxFrequencyHz: UInt64 {
+    /// Published receive coverage, in ascending order. The IC-705 has a gap from 200 to 400 MHz.
+    public var receiveRanges: [ClosedRange<UInt64>] {
         switch self {
-        case .ic7300mk2: 74_800_000
-        case .ic705: 470_000_000
+        case .ic7300mk2: [30_000...74_800_000]
+        case .ic705: [30_000...199_999_999, 400_000_000...470_000_000]
         }
+    }
+
+    public var minFrequencyHz: UInt64 { receiveRanges[0].lowerBound }
+    public var maxFrequencyHz: UInt64 { receiveRanges[receiveRanges.count - 1].upperBound }
+
+    public func canReceive(_ hz: UInt64) -> Bool {
+        receiveRanges.contains { $0.contains(hz) }
+    }
+
+    /// e.g. "0.03–74.8 MHz" or "0.03–199.999999, 400–470 MHz".
+    public var receiveRangeText: String {
+        receiveRanges
+            .map { "\(FrequencyInput.megahertz($0.lowerBound))–\(FrequencyInput.megahertz($0.upperBound))" }
+            .joined(separator: ", ") + " MHz"
+    }
+
+    /// Steps along the tuning grid, jumping over gaps in receive coverage.
+    public func step(_ hz: UInt64, by step: TuningStep, direction: Int) -> UInt64 {
+        let next = FrequencyInput.step(hz, by: step, direction: direction, minHz: minFrequencyHz, maxHz: maxFrequencyHz)
+        guard !canReceive(next) else { return next }
+        if direction > 0 {
+            return receiveRanges.first { $0.lowerBound > next }?.lowerBound ?? hz
+        }
+        guard let below = receiveRanges.last(where: { $0.upperBound < next }) else { return hz }
+        let size = UInt64(max(1, step.rawValue))
+        return max(below.lowerBound, below.upperBound / size * size)
     }
 
     public var supportsToneTuning: Bool {
@@ -503,4 +528,6 @@ public enum RadioClientEvent: Equatable, Sendable {
     case log(String)
     case error(RadioClientError)
     case pttAutoStopped(String)
+    /// The session ended without being asked to. Sent after teardown, so reconnecting is safe.
+    case linkLost(String)
 }

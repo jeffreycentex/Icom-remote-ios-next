@@ -116,6 +116,12 @@ public enum FrequencyInput {
         return "\(groupThousands(whole)).\(paddedFraction)"
     }
 
+    /// Fixed-format MHz readout with six decimals: 7_074_500 Hz → "7.074500".
+    public static func displayMHz(_ hz: UInt64) -> String {
+        let fraction = String(hz % 1_000_000)
+        return "\(hz / 1_000_000)." + String(repeating: "0", count: 6 - fraction.count) + fraction
+    }
+
     /// Compact range description in kHz, e.g. "30–74800 kHz".
     public static func rangeText(minHz: UInt64, maxHz: UInt64) -> String {
         "\(kilohertz(minHz))–\(kilohertz(maxHz)) kHz"

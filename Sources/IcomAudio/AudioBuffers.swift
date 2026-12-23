@@ -10,6 +10,12 @@ public final class SampleRing: @unchecked Sendable {
     private let generations: UnsafeMutablePointer<UInt64>
     private let written = Atomic<UInt64>(0)
     private let consumed = Atomic<UInt64>(0)
+    /// Samples before this position are to be skipped. Only the consumer moves `consumed`,
+    /// so discarding from another thread can never rewind a read in progress.
+    private let discardBefore = Atomic<UInt64>(0)
+    private let targetSamples = Atomic<Int>(0)
+    private let maximumSamples = Atomic<Int>(Int.max)
+    private var isPrimed = false // consumer thread only
 
     public init(capacity: Int) {
         let resolvedCapacity = max(1, capacity)
@@ -29,7 +35,7 @@ public final class SampleRing: @unchecked Sendable {
 
     /// Number of unread samples currently buffered.
     public var count: Int {
-        let c = consumed.load(ordering: .acquiring)
+        let c = max(consumed.load(ordering: .acquiring), discardBefore.load(ordering: .acquiring))
         let w = written.load(ordering: .acquiring)
         let delta = w &- c
         return min(capacity, Int(min(delta, UInt64(capacity))))
@@ -56,7 +62,7 @@ public final class SampleRing: @unchecked Sendable {
     public func read(into output: UnsafeMutablePointer<Float>, count: Int) -> Int {
         guard count > 0 else { return 0 }
 
-        let c = consumed.load(ordering: .relaxed)
+        let c = applyDiscard()
         let w = written.load(ordering: .acquiring)
         let available = Int(min(w &- c, UInt64(capacity)))
         let toRead = min(count, available)
@@ -81,7 +87,7 @@ public final class SampleRing: @unchecked Sendable {
     public func drainTagged(limit: Int) -> [(sample: Float, generation: UInt64)] {
         guard limit > 0 else { return [] }
 
-        let c = consumed.load(ordering: .relaxed)
+        let c = applyDiscard()
         let w = written.load(ordering: .acquiring)
         let available = Int(min(w &- c, UInt64(capacity)))
         let toRead = min(limit, available)
@@ -99,10 +105,79 @@ public final class SampleRing: @unchecked Sendable {
         return result
     }
 
-    /// Discards all currently unread samples.
+    /// Discards all currently unread samples. Safe from any thread; takes effect at the next read.
     public func discardPending() {
+        discardBefore.store(written.load(ordering: .acquiring), ordering: .releasing)
+    }
+
+    /// Consumer side: skips discarded samples and returns the read position.
+    private func applyDiscard() -> UInt64 {
+        let c = consumed.load(ordering: .relaxed)
+        let d = discardBefore.load(ordering: .acquiring)
+        guard d > c else { return c }
+        consumed.store(d, ordering: .releasing)
+        isPrimed = false
+        return d
+    }
+
+    /// Sets how much to queue before playing, and the backlog above which old audio is dropped.
+    public func setJitterBuffer(target: Int, maximum: Int) {
+        let resolvedTarget = min(max(0, target), capacity)
+        targetSamples.store(resolvedTarget, ordering: .relaxed)
+        maximumSamples.store(max(resolvedTarget, maximum), ordering: .relaxed)
+    }
+
+    /// Jitter-buffered `read`: plays silence until the target is queued, primes again after an
+    /// underrun, and skips to the target when a burst or clock drift has built up latency.
+    @discardableResult
+    public func readBuffered(into output: UnsafeMutablePointer<Float>, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        let target = max(targetSamples.load(ordering: .relaxed), min(count, capacity))
+        let c = applyDiscard()
         let w = written.load(ordering: .acquiring)
-        consumed.store(w, ordering: .releasing)
+        let available = Int(min(w &- c, UInt64(capacity)))
+
+        if !isPrimed {
+            guard available >= target else {
+                output.update(repeating: 0, count: count)
+                return 0
+            }
+            isPrimed = true
+        }
+        if available > max(target, maximumSamples.load(ordering: .relaxed)) {
+            consumed.store(w &- UInt64(target), ordering: .releasing)
+        }
+        let readCount = read(into: output, count: count)
+        if readCount < count { isPrimed = false }
+        return readCount
+    }
+}
+
+/// Decides when microphone capture must stop, given state updates that lag the PTT command.
+///
+/// Updates queued before key-down still say "not transmitting". Acting on them would cut the
+/// microphone and leave the radio sending silence.
+public struct TransmitCaptureGate: Sendable, Equatable {
+    private enum Phase: Sendable { case idle, starting, transmitting }
+    private var phase: Phase = .idle
+
+    public init() {}
+
+    public mutating func begin() { phase = .starting }
+    public mutating func end() { phase = .idle }
+
+    /// Returns true when capture should stop.
+    public mutating func observe(isTransmitting: Bool) -> Bool {
+        switch (phase, isTransmitting) {
+        case (.starting, true):
+            phase = .transmitting
+            return false
+        case (.starting, false), (.transmitting, true), (.idle, true):
+            return false
+        case (.transmitting, false), (.idle, false):
+            phase = .idle
+            return true
+        }
     }
 }
 

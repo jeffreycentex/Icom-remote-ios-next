@@ -4,6 +4,32 @@ All notable changes to **Icom Remote Next** are documented in this file.
 
 ## [Unreleased]
 
+### Transmit Safety
+- Releasing or disarming PTT before the radio confirms key-down no longer leaves it transmitting.
+- A lost key-down reply, or a failure anywhere in a tune, now unkeys the radio. An unconfirmed key-up is retried until the radio reports receive.
+- Low-power tune settings stay journaled until the radio confirms each one is restored.
+- A stale state update can no longer cut the microphone just as transmit starts.
+- PTT releases when iOS cancels the touch.
+
+### Connection
+- A silent link is detected after 15 seconds, or 5 while transmitting. The app then reconnects with backoff for up to 10 minutes, always disarmed.
+- Unreachable hosts and denied Local Network access fail after 10 seconds with an explanation instead of hanging.
+- A failed connect releases the radio's session, so it isn't left busy.
+- An unreadable Keychain can no longer cause saved radios to be overwritten. Deleting the last radio also deletes its password.
+
+### Audio & Recording
+- Added a receive jitter buffer with Low, Normal and High settings.
+- WAV headers are updated every 5 seconds, so a recording survives the app being killed.
+- Recording stops and is saved when the link drops.
+
+### Tuning & Interface
+- New MHz frequency display and keypad. Tuning, stepping and Quick Tunes are limited to each radio's receive coverage, including the IC-705's 200–400 MHz gap.
+- A Quick Tune no longer changes the mode when its frequency was rejected.
+- Error messages can be dismissed, and clear themselves while connected.
+- Connect becomes Cancel while connecting. Tunes can be cancelled while transmitting.
+- Low Power tune is hidden on the IC-705. Clearing all saved radios asks first.
+- Added a Licenses screen in Settings.
+
 ### Security & Transport Hardening
 - **Inbound `senderID` validation:** `UDPStreamActor` now drops post-handshake packets whose `senderID` does not match the negotiated `remoteSID` (while exempting control-stream `TokenResponse` `0x40` and `ConnInfoNotice` `0x90` session updates), and avoids resetting the receive timestamp on dropped packets.
 - **UDP receive error backoff:** `NWDatagramSocket.scheduleReceive` now applies capped exponential backoff (50 ms–500 ms) on repeated non-`ECANCELED` receive errors to prevent tight CPU spin loops on wedged network paths.

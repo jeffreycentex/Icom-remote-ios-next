@@ -19,6 +19,9 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
     private var _localIPv4: UInt32 = 0
     private var _isClosed = false
     private var _consecutiveReceiveErrors = 0
+    private var _isReceiving = false
+    private var _waitingError: String?
+    private static let connectTimeout: DispatchTimeInterval = .seconds(10)
     private var connectContinuation: CheckedContinuation<Void, Error>?
 
     #if canImport(Network)
@@ -119,6 +122,10 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
                 self?.handleStateChange(state, on: nwConnection)
             }
             nwConnection.start(queue: queue)
+            // Bad hostnames, no route and denied Local Network access park the connection in .waiting forever.
+            queue.asyncAfter(deadline: .now() + Self.connectTimeout) { [weak self] in
+                self?.failPendingConnect(on: nwConnection, host: host)
+            }
         }
         #else
         throw RadioClientError.disconnected("Network.framework is unavailable on this platform")
@@ -182,7 +189,15 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
                 return cont
             }
             pending?.resume()
-            scheduleReceive(on: nwConnection)
+            // .ready can recur after .waiting; the first receive loop is still running.
+            let shouldReceive = lock.withLock {
+                defer { _isReceiving = true }
+                return !_isReceiving
+            }
+            if shouldReceive { scheduleReceive(on: nwConnection) }
+
+        case .waiting(let error):
+            lock.withLock { _waitingError = error.localizedDescription }
 
         case .failed(let error):
             let pending: CheckedContinuation<Void, Error>? = lock.withLock {
@@ -205,6 +220,22 @@ public final class NWDatagramSocket: UDPDatagramSocket, @unchecked Sendable {
         default:
             break
         }
+    }
+
+    private func failPendingConnect(on nwConnection: NWConnection, host: String) {
+        let (pending, detail): (CheckedContinuation<Void, Error>?, String?) = lock.withLock {
+            defer { connectContinuation = nil }
+            return (connectContinuation, _waitingError)
+        }
+        guard let pending else { return }
+        let message: String
+        if nwConnection.currentPath?.unsatisfiedReason == .localNetworkDenied {
+            message = "Local Network access is off. Allow it for this app in Settings › Privacy & Security › Local Network."
+        } else {
+            message = "Can't reach \(host). Check the address and your network or VPN." + (detail.map { " (\($0))" } ?? "")
+        }
+        pending.resume(throwing: RadioClientError.disconnected(message))
+        nwConnection.cancel()
     }
 
     private func scheduleReceive(on nwConnection: NWConnection) {

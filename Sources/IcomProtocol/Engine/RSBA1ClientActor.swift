@@ -13,6 +13,10 @@ public struct RSBA1TimingConfig: Sendable {
     public var civRetryInterval: Duration
     public var toneTuneDuration: Duration
     public var autoTuneTimeout: Duration
+    /// Silence on every stream (pings included) after which the link is declared dead.
+    public var linkLossTimeout: Duration
+    /// Shorter limit while the radio may be transmitting: it stays keyed until the app reconnects.
+    public var transmitLinkLossTimeout: Duration
     public var streamConfigProvider: @Sendable (UDPStreamKind) -> UDPStreamConfig
 
     public init(
@@ -27,6 +31,8 @@ public struct RSBA1TimingConfig: Sendable {
         civRetryInterval: Duration = .milliseconds(500),
         toneTuneDuration: Duration = .seconds(5),
         autoTuneTimeout: Duration = .seconds(30),
+        linkLossTimeout: Duration = .seconds(15),
+        transmitLinkLossTimeout: Duration = .seconds(5),
         streamConfigProvider: @escaping @Sendable (UDPStreamKind) -> UDPStreamConfig = { UDPStreamConfig.standard(for: $0) }
     ) {
         self.loginTimeout = loginTimeout
@@ -40,6 +46,8 @@ public struct RSBA1TimingConfig: Sendable {
         self.civRetryInterval = civRetryInterval
         self.toneTuneDuration = toneTuneDuration
         self.autoTuneTimeout = autoTuneTimeout
+        self.linkLossTimeout = linkLossTimeout
+        self.transmitLinkLossTimeout = transmitLinkLossTimeout
         self.streamConfigProvider = streamConfigProvider
     }
 
@@ -81,9 +89,15 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private var token: UInt32 = 0
 
     private var ownsVoicePTT = false
+    /// True from the moment key-down is sent until it is confirmed or undone. The radio may be keyed.
+    private var pttStartInFlight = false
+    private var pttReleaseRequested = false
     private var ownsToneTune = false
     private var tuneCancelled = false
     private var isDisconnecting = false
+    private var disconnectWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Bumped by every connect and disconnect so a superseded connect never tears down its successor.
+    private var sessionGeneration: UInt64 = 0
     private var idlePollCounter: UInt64 = 0
     private var civStallCount: Int = 0
     private var audioStallAlerted = false
@@ -99,6 +113,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     private var watchdogTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var pttTimeoutTask: Task<Void, Never>?
+    private var linkMonitorTask: Task<Void, Never>?
     private var tuneSleepTask: Task<Void, Never>?
 
     // MARK: - Handshake Synchronization (Zero Polling)
@@ -156,9 +171,12 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     }
 
     private func establishSession(config: RadioConnectionConfig, sendWakePowerOn: Bool) async throws {
-        if state.phase != .disconnected || controlStream != nil {
+        while state.phase != .disconnected || controlStream != nil || isDisconnecting {
             await disconnect()
         }
+        // No suspension point may separate this from assigning the streams below.
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
 
         do {
             state = RadioState()
@@ -185,6 +203,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             let audioLocalPort = try await audio.bindLocal(port: 0)
 
             try await control.start(host: config.host, remotePort: config.controlPort)
+            try requireCurrentSession(generation)
             startControlConsumer(control)
 
             resetHandshakeProgress()
@@ -212,6 +231,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             try await waitForHandshake(timeout: timing.loginTimeout, timeoutMessage: "Timed out waiting for login response") {
                 loginReply != nil
             }
+            try requireCurrentSession(generation)
             guard let login = loginReply else {
                 throw RadioClientError.handshakeTimeout("Missing login response")
             }
@@ -240,6 +260,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             try await waitForHandshake(timeout: timing.streamGrantTimeout, timeoutMessage: "Timed out waiting for authorization and capabilities") {
                 authOK && discoveredRadio != nil
             }
+            try requireCurrentSession(generation)
             guard let radio = discoveredRadio else {
                 throw RadioClientError.handshakeTimeout("Missing radio capabilities")
             }
@@ -263,6 +284,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             try await waitForHandshake(timeout: timing.streamGrantTimeout, timeoutMessage: "Timed out waiting for stream grant") {
                 streamGrant != nil
             }
+            try requireCurrentSession(generation)
             guard case .ports(let grantedCIVPort, let grantedAudioPort) = streamGrant else {
                 throw RadioClientError.handshakeTimeout("Missing stream grant")
             }
@@ -277,6 +299,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
             try await civ.start(host: config.host, remotePort: grantedCIVPort)
             try await audio.start(host: config.host, remotePort: grantedAudioPort)
+            try requireCurrentSession(generation)
             let now = ContinuousClock.now
             lastCIVReceivedAt = now
             lastAudioReceivedAt = now
@@ -299,6 +322,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
             // 5. Initial Transceiver State, Unkey Safety, Crash Recovery & Modulation Setup
             try await queryInitialState(config: config)
+            try requireCurrentSession(generation)
             if state.isTransmitting {
                 _ = try await executeCIV([0x1C, 0x00, 0x00]) { frame in
                     frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
@@ -311,6 +335,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
             try await restorePendingTuneIfNeeded(config: config)
             try await configureModulationPathsOnConnect(config: config)
+            try requireCurrentSession(generation)
 
             state.isPTTArmed = false
             state.phase = .ready
@@ -320,14 +345,20 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
             startSessionLoops()
         } catch {
+            // A disconnect or newer connect already tore this attempt down.
+            guard generation == sessionGeneration else { throw RadioClientError.cancelled }
             await cleanupAfterConnectFailure(error)
             throw error
         }
     }
 
+    private func requireCurrentSession(_ generation: UInt64) throws {
+        guard generation == sessionGeneration else { throw RadioClientError.cancelled }
+    }
+
     public func powerOffAndDisconnect() async throws {
         _ = try requireReadyForControl()
-        if ownsVoicePTT || state.transmitUncertain {
+        if ownsVoicePTT || pttStartInFlight || state.transmitUncertain {
             await stopPTT(reason: "Powering off", forceRadioUnkey: true)
         }
         if ownsToneTune || state.isTuning {
@@ -342,9 +373,32 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     }
 
     public func disconnect() async {
-        guard !isDisconnecting else { return }
+        await tearDownSession(linkIsDead: false)
+    }
+
+    /// Reports an unrequested disconnect, tears the session down, then emits `.linkLost`.
+    private func handleLinkLoss(_ message: String) async {
+        guard state.phase.hasOpenSession, !isDisconnecting else { return }
+        eventContinuation.yield(.error(.disconnected(message)))
+        await tearDownSession(linkIsDead: true)
+        eventContinuation.yield(.linkLost(message))
+    }
+
+    /// With `linkIsDead`, skips every CI-V exchange that would only time out. Journaled
+    /// settings stay on disk and are restored by the next connect.
+    private func tearDownSession(linkIsDead: Bool) async {
+        if isDisconnecting {
+            await withCheckedContinuation { disconnectWaiters.append($0) }
+            return
+        }
         isDisconnecting = true
-        defer { isDisconnecting = false }
+        sessionGeneration &+= 1
+        defer {
+            isDisconnecting = false
+            let waiters = disconnectWaiters
+            disconnectWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
 
         cancelSessionTasks()
         tuneCancelled = true
@@ -358,8 +412,15 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             state.statusMessage = "Disconnecting..."
             publishState()
 
-            if ownsVoicePTT || state.transmitUncertain {
-                await stopPTT(reason: "Disconnected", forceRadioUnkey: ownsVoicePTT)
+            if linkIsDead {
+                if mayBeKeyed, let civ = civStream {
+                    let unkey = CIVCodec.encode(command: [0x1C, 0x00, 0x00], radioAddress: state.civAddress)
+                    try? await sendEncodedCIV(unkey, on: civ)
+                }
+                ownsVoicePTT = false
+                ownsToneTune = false
+            } else if ownsVoicePTT || pttStartInFlight || state.transmitUncertain {
+                await stopPTT(reason: "Disconnected", forceRadioUnkey: true)
             }
             if ownsToneTune {
                 ownsToneTune = false
@@ -367,7 +428,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                     frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
                 }
             }
-            if let config = activeConfig {
+            if !linkIsDead, let config = activeConfig {
                 try? await restorePendingTuneIfNeeded(config: config)
                 await restoreModulationPathsOnDisconnect(config: config)
             }
@@ -429,12 +490,88 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         publishState()
     }
 
+    /// Whether this client may have left the radio transmitting.
+    private var mayBeKeyed: Bool {
+        ownsVoicePTT || pttStartInFlight || ownsToneTune || state.transmitUncertain
+    }
+
+    public func disconnectForTermination() async {
+        sessionGeneration &+= 1
+        cancelSessionTasks()
+        tuneCancelled = true
+        tuneSleepTask?.cancel()
+        tuneSleepTask = nil
+        failHandshakeWaiter(with: RadioClientError.cancelled)
+
+        await civEngine?.cancelAll()
+        civEngine = nil
+
+        audioEventTask?.cancel()
+        audioEventTask = nil
+        civEventTask?.cancel()
+        civEventTask = nil
+        controlEventTask?.cancel()
+        controlEventTask = nil
+
+        if let civ = civStream {
+            if mayBeKeyed {
+                let unkeyCIV = CIVCodec.encode(command: [0x1C, 0x00, 0x00], radioAddress: state.civAddress)
+                try? await sendEncodedCIV(unkeyCIV, on: civ)
+            }
+            let closePkt = RSBA1Packet.civOpenClose(
+                senderID: await civ.localSID,
+                receiverID: await civ.remoteSID,
+                sendSeq: nextCIVSeq(),
+                isClose: true
+            )
+            try? await civ.sendTracked(closePkt)
+        }
+
+        if let audio = audioStream {
+            await audio.stop(sendDisconnect: true)
+            audioStream = nil
+        }
+        if let civ = civStream {
+            await civ.stop(sendDisconnect: true)
+            civStream = nil
+        }
+        if let control = controlStream {
+            if token != 0 {
+                let removeToken = RSBA1Packet.tokenRequest(
+                    senderID: await control.localSID,
+                    receiverID: await control.remoteSID,
+                    magic: RSBA1Constants.tokenRemoveMagic,
+                    innerSeq: nextControlInnerSeq(),
+                    tokRequest: tokRequest,
+                    token: token
+                )
+                try? await control.sendTracked(removeToken)
+            }
+            await control.stop(sendDisconnect: true)
+            controlStream = nil
+        }
+
+        activeConfig = nil
+        encodedUsername = Data()
+        txPCMBuffer.removeAll()
+        ownsVoicePTT = false
+        ownsToneTune = false
+        token = 0
+        handshakeStage = .idle
+        state = RadioState()
+        state.managesDataMod = managesDataModPref
+        state.managesVoiceMod = managesVoiceModPref
+        publishState()
+    }
+
     // MARK: - Transceiver Controls
 
     public func setFrequencyHz(_ hz: UInt64) async throws {
         let config = try requireReadyForControl()
-        guard (config.profile.minFrequencyHz...config.profile.maxFrequencyHz).contains(hz) else {
-            throw RadioClientError.invalidInput("Frequency \(hz) Hz is outside \(config.profile.name) range")
+        guard config.profile.canReceive(hz) else {
+            throw RadioClientError.invalidInput(
+                "\(FrequencyInput.megahertz(hz)) MHz is outside what the \(config.profile.name) receives (\(config.profile.receiveRangeText))"
+            )
         }
         let payload = [UInt8(0x05)] + CIVCodec.encodeFrequencyHz(hz)
         _ = try await executeCIV(payload) { frame in
@@ -708,7 +845,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     public func setPTTArmed(_ armed: Bool) async throws {
         if !armed {
             state.isPTTArmed = false
-            if ownsVoicePTT {
+            if ownsVoicePTT || pttStartInFlight {
                 await stopPTT(reason: "Voice PTT disarmed", forceRadioUnkey: false)
             } else {
                 publishState()
@@ -728,17 +865,30 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         }
         let config = try requireVoiceTransmitPrerequisites()
         try verifyActiveVoicePath(config: config)
+        guard !pttStartInFlight else { throw RadioClientError.cancelled }
 
-        _ = try await executeCIV([0x1C, 0x00, 0x01]) { frame in
-            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x01)
+        pttStartInFlight = true
+        pttReleaseRequested = false
+        defer { pttStartInFlight = false }
+
+        do {
+            _ = try await executeCIV([0x1C, 0x00, 0x01]) { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x01)
+            }
+        } catch {
+            // Only the reply may have been lost: the radio could be transmitting.
+            if state.phase.hasOpenSession {
+                await unkeyRadio(reason: "Key-down failed")
+            }
+            throw error
         }
 
-        // Re-check in case disconnect/disarm occurred while awaiting CI-V reply.
-        guard state.phase == .ready, state.isPTTArmed else {
-            _ = try? await executeCIV([0x1C, 0x00, 0x00]) { frame in
-                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+        // Released, disarmed or disconnected while awaiting the CI-V reply.
+        guard state.phase == .ready, state.isPTTArmed, !pttReleaseRequested else {
+            if state.phase.hasOpenSession {
+                await unkeyRadio(reason: "Released")
             }
-            throw RadioClientError.transmitLocked("Voice PTT was disarmed")
+            throw RadioClientError.cancelled
         }
 
         ownsVoicePTT = true
@@ -765,17 +915,23 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         pttTimeoutTask = nil
         txPCMBuffer.removeAll(keepingCapacity: true)
 
-        let shouldUnkey = ownsVoicePTT || state.transmitUncertain || forceRadioUnkey
+        if pttStartInFlight { pttReleaseRequested = true }
+        // The CI-V bus is FIFO, so an unkey issued during key-down is sent right after it.
+        let shouldUnkey = ownsVoicePTT || pttStartInFlight || state.transmitUncertain || forceRadioUnkey
         ownsVoicePTT = false
         if forceRadioUnkey {
             state.isPTTArmed = false
         }
 
-        guard shouldUnkey else {
+        guard shouldUnkey, civEngine != nil else {
             publishState()
             return
         }
+        await unkeyRadio(reason: reason)
+    }
 
+    /// Sends key-up and records whether the radio confirmed it.
+    private func unkeyRadio(reason: String) async {
         do {
             _ = try await executeCIV([0x1C, 0x00, 0x00]) { frame in
                 frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
@@ -832,7 +988,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
     public func runTune(_ kind: TuneKind) async throws {
         let config = try requireReadyForControl()
-        guard !state.isTransmitting, !state.transmitUncertain else {
+        guard !state.isTransmitting, !state.transmitUncertain, !pttStartInFlight else {
             throw RadioClientError.transmitLocked("Cannot tune while transmitting")
         }
         if (kind == .lowPower || kind == .powered) && !config.profile.supportsToneTuning {
@@ -1013,9 +1169,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         case .remoteDisconnected, .socketClosed:
             if handshakeStage != .ready && handshakeStage != .idle {
                 failHandshakeWaiter(with: .disconnected("Control stream closed"))
-            } else if state.phase.hasOpenSession && !isDisconnecting {
-                eventContinuation.yield(.error(.disconnected("Radio closed control connection")))
-                await disconnect()
+            } else {
+                await handleLinkLoss("Radio closed control connection")
             }
         }
     }
@@ -1135,8 +1290,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 if status.isRejected {
                     eventContinuation.yield(.error(.protocolError("Radio rejected stream request")))
                 } else if status.isDisconnected && !isDisconnecting {
-                    eventContinuation.yield(.error(.disconnected("Radio disconnected")))
-                    await disconnect()
+                    await handleLinkLoss("Radio disconnected")
                 }
             }
             return
@@ -1202,6 +1356,10 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             if civStallCount > 0 {
                 civStallCount = 0
                 eventContinuation.yield(.log("CI-V stream recovered."))
+                if state.phase.hasOpenSession {
+                    state.statusMessage = "Connected to \(state.connectedRadioName)"
+                    publishState()
+                }
             }
             let frames = civDefragmenter.feed(civBytes)
             for frame in frames {
@@ -1209,10 +1367,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 await civEngine?.ingest(frame)
             }
         case .remoteDisconnected, .socketClosed:
-            if state.phase.hasOpenSession && !isDisconnecting {
-                eventContinuation.yield(.error(.disconnected("CI-V stream closed")))
-                await disconnect()
-            }
+            await handleLinkLoss("CI-V stream closed")
         case .rttUpdated:
             break
         }
@@ -1236,10 +1391,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             audioStallAlerted = false
             rxAudioContinuation.yield(pcm)
         case .remoteDisconnected, .socketClosed:
-            if state.phase.hasOpenSession && !isDisconnecting {
-                eventContinuation.yield(.error(.disconnected("Audio stream closed")))
-                await disconnect()
-            }
+            await handleLinkLoss("Audio stream closed")
         case .rttUpdated:
             break
         }
@@ -1324,6 +1476,10 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             let tx = frame.payload[idx + 2] != 0
             if state.isTransmitting != tx {
                 state.isTransmitting = tx
+                changed = true
+            }
+            if !tx && state.transmitUncertain && !pttStartInFlight {
+                state.transmitUncertain = false
                 changed = true
             }
         case 0x1C where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x01:
@@ -1474,6 +1630,26 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             }
         }
 
+        linkMonitorTask?.cancel()
+        linkMonitorTask = Task { [weak self] in
+            guard let self else { return }
+            let step = max(
+                Duration.milliseconds(5),
+                min(self.timing.linkLossTimeout, self.timing.transmitLinkLossTimeout) / 10
+            )
+            var silentTicks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: step)
+                if Task.isCancelled { break }
+                // Two ticks, so datagrams queued during an OS pause are processed before judging.
+                silentTicks = await self.isLinkSilent() ? silentTicks + 1 : 0
+                if silentTicks >= 2 {
+                    await self.handleLinkLoss("Lost contact with the radio")
+                    break
+                }
+            }
+        }
+
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             guard let self else { return }
@@ -1500,6 +1676,20 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         try? await control.sendTracked(pkt)
     }
 
+    /// Control pings are answered every 500 ms, so silence on all streams means the link is down.
+    private func isLinkSilent() async -> Bool {
+        guard state.phase.hasOpenSession else { return false }
+        var newest: ContinuousClock.Instant?
+        for stream in [controlStream, civStream, audioStream].compactMap({ $0 }) {
+            let last = await stream.lastReceivedAt
+            newest = max(newest ?? last, last)
+        }
+        guard let newest else { return false }
+        let isKeyed = mayBeKeyed || state.isTransmitting || state.isTuning
+        let limit = isKeyed ? min(timing.linkLossTimeout, timing.transmitLinkLossTimeout) : timing.linkLossTimeout
+        return newest.duration(to: .now) >= limit
+    }
+
     private func runWatchdogsTick() async {
         guard state.phase.hasOpenSession else { return }
         let now = ContinuousClock.now
@@ -1510,6 +1700,9 @@ public actor RSBA1ClientActor: RadioClientProtocol {
 
             if civStallCount == 1 {
                 eventContinuation.yield(.log("CI-V watchdog: requesting data start"))
+            } else if civStallCount == 3 {
+                state.statusMessage = "Radio is not answering"
+                publishState()
             }
 
             if let civ = civStream {
@@ -1575,14 +1768,23 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         if state.phase == .transmitting || state.phase == .tuning {
             commands = [[0x15, 0x11], [0x15, 0x12], [0x1C, 0x00]]
         } else {
+            // Never raise power or change mode until the transmitter is known to be released.
+            if state.tuneRestorePending, !state.transmitUncertain, state.phase == .ready, let config = activeConfig {
+                try? await restorePendingTuneIfNeeded(config: config)
+                return
+            }
             idlePollCounter &+= 1
+            if state.transmitUncertain {
+                // Keep trying to release the transmitter until the radio reports receive.
+                try? await sendCIVFireAndForget([0x1C, 0x00, 0x00])
+            }
             if idlePollCounter.isMultiple(of: 4) {
                 commands = [
-                    [0x15, 0x02], [0x1A, 0x09], [0x03],
+                    [0x15, 0x02], [0x1A, 0x09], [0x03], [0x1C, 0x00],
                     [0x16, 0x02], [0x16, 0x22], [0x16, 0x40], [0x16, 0x41], [0x16, 0x44], [0x0F]
                 ]
             } else {
-                commands = [[0x15, 0x02], [0x1A, 0x09], [0x03]]
+                commands = [[0x15, 0x02], [0x1A, 0x09], [0x03], [0x1C, 0x00]]
             }
         }
 
@@ -1607,7 +1809,11 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         idlePollCounter = 0
         civStallCount = 0
         audioStallAlerted = false
-        _ = try await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
+        do {
+            _ = try await executeCIV([0x03]) { $0.command == 0x03 || $0.command == 0x00 }
+        } catch RadioClientError.commandTimeout {
+            throw RadioClientError.commandTimeout("The radio isn't answering. If it's in standby, use the Wake button.")
+        }
         _ = try await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
         _ = try await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
         _ = try await executeCIV([0x1C, 0x00]) { Self.isSubcommandReply($0, command: 0x1C, sub: 0x00) }
@@ -1737,6 +1943,9 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         let origData: UInt8 = state.dataMode ? 1 : 0
         let origFilter = UInt8(clamping: max(1, state.filter))
         let origPower = state.rfPowerRaw
+        guard !state.tuneRestorePending else {
+            throw RadioClientError.transmitLocked("Tune settings restore is pending")
+        }
 
         if lowPower {
             let keys = Self.tuneJournalKeys(config: config)
@@ -1746,6 +1955,20 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                 keys.filter: Int(origFilter),
                 keys.power: Int(origPower)
             ])
+        }
+
+        // From here every failure must go through cleanup: settings may be changed or the radio keyed.
+        do {
+            try await prepareAndSendTuneTone(lowPower: lowPower, origData: origData, origFilter: origFilter)
+        } catch {
+            await cleanupToneTune(config: config, lowPower: lowPower)
+            throw error
+        }
+        await cleanupToneTune(config: config, lowPower: lowPower)
+    }
+
+    private func prepareAndSendTuneTone(lowPower: Bool, origData: UInt8, origFilter: UInt8) async throws {
+        if lowPower {
             let lowPowerPayload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(38)
             _ = try await executeCIV(lowPowerPayload) { frame in
                 frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
@@ -1760,82 +1983,54 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             }
         }
 
+        guard !tuneCancelled else { return }
+        ownsToneTune = true
         _ = try await executeCIV([0x1C, 0x00, 0x01]) { frame in
             frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x01)
         }
-        ownsToneTune = true
         state.isTransmitting = true
         publishState()
 
-        do {
-            let toneFrame = Self.make1kHzSineFrame1920(amplitude: 4096)
-            try await sendTxPCM48kMono16(toneFrame)
-            _ = try await executeCIV([0x1C, 0x01, 0x02]) { frame in
-                frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
-            }
-
-            let deadline = ContinuousClock.now.advanced(by: timing.toneTuneDuration)
-            while !tuneCancelled && ContinuousClock.now < deadline {
-                try await sendTxPCM48kMono16(toneFrame)
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                if remaining <= .zero { break }
-                try await sleepTune(for: min(.milliseconds(20), remaining))
-            }
-        } catch {
-            await cleanupToneTune(
-                config: config,
-                lowPower: lowPower,
-                origMode: origMode,
-                origData: origData,
-                origFilter: origFilter,
-                origPower: origPower
-            )
-            throw error
+        let toneFrame = Self.make1kHzSineFrame1920(amplitude: 4096)
+        try await sendTxPCM48kMono16(toneFrame)
+        _ = try await executeCIV([0x1C, 0x01, 0x02]) { frame in
+            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
         }
 
-        await cleanupToneTune(
-            config: config,
-            lowPower: lowPower,
-            origMode: origMode,
-            origData: origData,
-            origFilter: origFilter,
-            origPower: origPower
-        )
+        let deadline = ContinuousClock.now.advanced(by: timing.toneTuneDuration)
+        while !tuneCancelled && ContinuousClock.now < deadline {
+            try await sendTxPCM48kMono16(toneFrame)
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            if remaining <= .zero { break }
+            try await sleepTune(for: min(.milliseconds(20), remaining))
+        }
     }
 
-    private func cleanupToneTune(
-        config: RadioConnectionConfig,
-        lowPower: Bool,
-        origMode: UInt8,
-        origData: UInt8,
-        origFilter: UInt8,
-        origPower: UInt8
-    ) async {
+    private func cleanupToneTune(config: RadioConnectionConfig, lowPower: Bool) async {
+        let mayHaveKeyed = ownsToneTune
         ownsToneTune = false
         txPCMBuffer.removeAll(keepingCapacity: true)
+        // The session is going or gone: teardown sends the unkey, and the journal survives for next connect.
+        guard state.phase.hasOpenSession else { return }
 
-        _ = try? await executeCIV([0x1C, 0x00, 0x00]) { frame in
-            frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x00, expectedValue: 0x00)
+        if mayHaveKeyed {
+            await unkeyRadio(reason: "Tune finished")
+            state.isTransmitting = false
         }
-        state.isTransmitting = false
-
-        if tuneCancelled {
+        if tuneCancelled, mayHaveKeyed {
             _ = try? await executeCIV([0x1C, 0x01, 0x01]) { frame in
                 frame.isAck || Self.isSubcommandReply(frame, command: 0x1C, sub: 0x01)
             }
         }
-
-        if lowPower {
-            await restoreTuneSettings(
-                config: config,
-                mode: origMode,
-                dataMode: origData,
-                filter: origFilter,
-                power: origPower
-            )
+        if lowPower, state.transmitUncertain {
+            state.tuneRestorePending = true
+        } else if lowPower, state.phase.hasOpenSession {
+            try? await restorePendingTuneIfNeeded(config: config)
         }
     }
 
+    /// Restores journaled pre-tune settings. Whatever the radio does not confirm stays journaled,
+    /// keeps `tuneRestorePending` set, and is retried by the status poll and the next connect.
     private func restorePendingTuneIfNeeded(config: RadioConnectionConfig) async throws {
         let keys = Self.tuneJournalKeys(config: config)
         let map = (try? restoreStore.load()) ?? [:]
@@ -1848,54 +2043,70 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         state.tuneRestorePending = true
         publishState()
 
-        let mode = map[keys.mode].map(UInt8.init)
-        let dataMode = map[keys.data].map(UInt8.init)
-        let filter = map[keys.filter].map(UInt8.init)
-        let power = map[keys.power].map(UInt8.init)
+        func saved(_ key: String) -> UInt8? { map[key].flatMap { UInt8(exactly: $0) } }
+        let filter = saved(keys.filter) ?? UInt8(clamping: max(1, state.filter))
+        var allRestored = true
 
-        await restoreTuneSettings(config: config, mode: mode, dataMode: dataMode, filter: filter, power: power)
-        state.tuneRestorePending = false
+        if let power = saved(keys.power) {
+            let payload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(power)
+            if await restoreSetting(payload, matchReply: { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
+            }) {
+                state.rfPowerRaw = power
+                state.rfPowerPercent = Int((Double(power) / 255.0 * 100.0).rounded())
+                try? restoreStore.update([:], removing: [keys.power])
+            } else {
+                allRestored = false
+            }
+        }
+        if allRestored, let mode = saved(keys.mode) {
+            if await restoreSetting([0x06, mode, filter], matchReply: { frame in
+                frame.isAck || frame.command == 0x01 || frame.command == 0x04
+            }) {
+                if let parsedMode = RadioMode(civCode: mode) {
+                    state.mode = parsedMode
+                    state.unsupportedModeCode = nil
+                } else {
+                    state.unsupportedModeCode = mode
+                }
+                state.filter = Int(filter)
+            } else {
+                allRestored = false
+            }
+        }
+        if allRestored, let dataMode = saved(keys.data) {
+            let dataCmd: [UInt8] = dataMode != 0 ? [0x1A, 0x06, 0x01, filter] : [0x1A, 0x06, 0x00, 0x00]
+            if await restoreSetting(dataCmd, matchReply: { frame in
+                frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
+            }) {
+                state.dataMode = dataMode != 0
+            } else {
+                allRestored = false
+            }
+        }
+
+        if allRestored {
+            try? restoreStore.update([:], removing: [keys.mode, keys.data, keys.filter, keys.power])
+            state.tuneRestorePending = false
+        }
+        publishState()
     }
 
-    private func restoreTuneSettings(
-        config: RadioConnectionConfig,
-        mode: UInt8?,
-        dataMode: UInt8?,
-        filter: UInt8?,
-        power: UInt8?
-    ) async {
-        if let power {
-            let payload = [UInt8(0x14), 0x0A] + CIVCodec.encodeLevel0To255(power)
-            _ = try? await executeCIV(payload) { frame in
-                frame.isAck || Self.isSubcommandReply(frame, command: 0x14, sub: 0x0A)
-            }
-            state.rfPowerRaw = power
-            state.rfPowerPercent = Int((Double(power) / 255.0 * 100.0).rounded())
+    /// Returns false only when the outcome is unknown and worth retrying. An explicit radio
+    /// rejection is final: retrying would fail forever and keep PTT locked.
+    private func restoreSetting(
+        _ command: [UInt8],
+        matchReply: @escaping @Sendable (CIVFrame) -> Bool
+    ) async -> Bool {
+        do {
+            _ = try await executeCIV(command, matchReply: matchReply)
+            return true
+        } catch RadioClientError.protocolError(let message) {
+            eventContinuation.yield(.log("Could not restore a pre-tune setting: \(message)"))
+            return true
+        } catch {
+            return false
         }
-        if let mode {
-            let flt = filter ?? UInt8(clamping: max(1, state.filter))
-            _ = try? await executeCIV([0x06, mode, flt]) { frame in
-                frame.isAck || frame.command == 0x01 || frame.command == 0x04
-            }
-            if let parsedMode = RadioMode(civCode: mode) {
-                state.mode = parsedMode
-                state.unsupportedModeCode = nil
-            } else {
-                state.unsupportedModeCode = mode
-            }
-            state.filter = Int(flt)
-        }
-        if let dataMode {
-            let flt = filter ?? UInt8(clamping: max(1, state.filter))
-            let dataCmd: [UInt8] = dataMode != 0 ? [0x1A, 0x06, 0x01, flt] : [0x1A, 0x06, 0x00, 0x00]
-            _ = try? await executeCIV(dataCmd) { frame in
-                frame.isAck || Self.isSubcommandReply(frame, command: 0x1A, sub: 0x06)
-            }
-            state.dataMode = dataMode != 0
-        }
-
-        let keys = Self.tuneJournalKeys(config: config)
-        try? restoreStore.update([:], removing: [keys.mode, keys.data, keys.filter, keys.power])
     }
 
     // MARK: - CI-V Execution & Helpers
@@ -2034,6 +2245,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
     }
 
     private func cleanupAfterConnectFailure(_ error: Error) async {
+        let loggedIn = token != 0
         cancelSessionTasks()
         failHandshakeWaiter(with: (error as? RadioClientError) ?? .protocolError(error.localizedDescription))
         await civEngine?.cancelAll()
@@ -2046,18 +2258,31 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         controlEventTask?.cancel()
         controlEventTask = nil
 
-        if let audio = audioStream {
-            await audio.stop(sendDisconnect: false)
-            audioStream = nil
+        // Detach everything before suspending, so a new connect never has its streams cleared here.
+        let generation = sessionGeneration
+        let (audio, civ, control) = (audioStream, civStream, controlStream)
+        (audioStream, civStream, controlStream) = (nil, nil, nil)
+        let (sessionToken, sessionTokRequest, innerSeq) = (token, tokRequest, nextControlInnerSeq())
+        token = 0
+
+        await audio?.stop(sendDisconnect: loggedIn)
+        await civ?.stop(sendDisconnect: loggedIn)
+        if let control {
+            if loggedIn {
+                // Release the session so the radio isn't left busy.
+                let removeToken = RSBA1Packet.tokenRequest(
+                    senderID: await control.localSID,
+                    receiverID: await control.remoteSID,
+                    magic: RSBA1Constants.tokenRemoveMagic,
+                    innerSeq: innerSeq,
+                    tokRequest: sessionTokRequest,
+                    token: sessionToken
+                )
+                try? await control.sendTracked(removeToken)
+            }
+            await control.stop(sendDisconnect: loggedIn)
         }
-        if let civ = civStream {
-            await civ.stop(sendDisconnect: false)
-            civStream = nil
-        }
-        if let control = controlStream {
-            await control.stop(sendDisconnect: false)
-            controlStream = nil
-        }
+        guard generation == sessionGeneration else { return }
 
         activeConfig = nil
         encodedUsername = Data()
@@ -2079,6 +2304,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         pollTask = nil
         pttTimeoutTask?.cancel()
         pttTimeoutTask = nil
+        linkMonitorTask?.cancel()
+        linkMonitorTask = nil
     }
 
     private func nextControlInnerSeq() -> UInt16 {

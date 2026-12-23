@@ -12,6 +12,9 @@ public protocol RadioClientProtocol: Sendable {
     func connect(config: RadioConnectionConfig) async throws
     func wakeAndConnect(config: RadioConnectionConfig) async throws
     func disconnect() async
+    /// Fast teardown for app termination (`applicationWillTerminate`) that immediately sends
+    /// unkey (if needed), CI-V close, stream disconnects, and token removal without blocking on CI-V replies.
+    func disconnectForTermination() async
     func powerOffAndDisconnect() async throws
 
     func setFrequencyHz(_ hz: UInt64) async throws

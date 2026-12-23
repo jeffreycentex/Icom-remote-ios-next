@@ -99,6 +99,8 @@ public final class WAVRecorder: @unchecked Sendable {
     static let bytesPerSecond: Double = 96_000.0
     static let headerByteCount: UInt64 = 44
     static let maxFrameBytes: Int = 19_200
+    /// Audio written between header updates (5 s), so a killed app leaves a playable file.
+    static let headerRefreshBytes: UInt64 = 480_000
     static let maxPayloadBytes: UInt64 = (UInt64(UInt32.max) - 36) & ~1
 
     public let failures: AsyncStream<WAVRecordingFailure>
@@ -126,6 +128,8 @@ public final class WAVRecorder: @unchecked Sendable {
     private var ioInFlight: Bool = false
     private var committedPayloadBytes: UInt64 = 0
     private var projectedPayloadBytes: UInt64 = 0
+    /// Payload size in the on-disk header. Touched only on `ioQueue`.
+    private var headerPayloadBytes: UInt64 = 0
     private var sessionError: WAVRecordingError?
     private var stopDrainContinuation: CheckedContinuation<Void, Never>?
 
@@ -172,6 +176,7 @@ public final class WAVRecorder: @unchecked Sendable {
                         let initialHeader = Self.makeRIFFHeader(payloadBytes: 0)
                         try Self.writeAll(initialHeader, to: createdOutput)
                         try createdOutput.synchronize()
+                        headerPayloadBytes = 0
                     } catch {
                         try? createdOutput.close()
                         throw Self.asWAVError(error)
@@ -416,6 +421,18 @@ public final class WAVRecorder: @unchecked Sendable {
                     Self.recoverOutput(currentOutput, truncatePayloadBytes: safePayloadBytes)
                     writeFailure = Self.asWAVError(error)
                     break
+                }
+            }
+
+            let totalPayloadBytes = baseCommittedBytes + writtenInBatch
+            if writeFailure == nil, totalPayloadBytes - headerPayloadBytes >= Self.headerRefreshBytes {
+                do {
+                    try currentOutput.seek(toOffset: 0)
+                    try Self.writeAll(Self.makeRIFFHeader(payloadBytes: totalPayloadBytes), to: currentOutput)
+                    try currentOutput.seek(toOffset: Self.headerByteCount + totalPayloadBytes)
+                    headerPayloadBytes = totalPayloadBytes
+                } catch {
+                    writeFailure = Self.asWAVError(error)
                 }
             }
 

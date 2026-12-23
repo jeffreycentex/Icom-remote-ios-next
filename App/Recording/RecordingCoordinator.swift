@@ -45,6 +45,11 @@ final class RecordingCoordinator {
         recorder.enqueue(pcm)
     }
 
+    /// Closes the file without touching main-actor state, for use while the main thread is blocked.
+    nonisolated func finalizeForTermination() async {
+        _ = try? await recorder.stop()
+    }
+
     func start(frequencyHz: UInt64, mode: String) async {
         guard !isRecording, !isSaving else { return }
         recordingError = nil

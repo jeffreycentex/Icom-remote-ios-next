@@ -124,4 +124,74 @@ struct AudioBuffersTests {
         #expect(PCM16Framer.decode(Data([0x00, 0x01, 0x02])).isEmpty)
         #expect(PCM16Framer.decode(Data()).isEmpty)
     }
+
+    @Test("readBuffered primes to its target, re-primes after an underrun, and trims excess latency")
+    func jitterBuffer() {
+        let ring = SampleRing(capacity: 100)
+        ring.setJitterBuffer(target: 10, maximum: 20)
+        func write(_ range: Range<Int>) { for i in range { ring.write(Float(i)) } }
+        func read(_ count: Int) -> [Float] {
+            var out = [Float](repeating: -1, count: count)
+            out.withUnsafeMutableBufferPointer { _ = ring.readBuffered(into: $0.baseAddress!, count: count) }
+            return out
+        }
+
+        write(1..<6)
+        #expect(read(4) == [0, 0, 0, 0])
+        #expect(ring.count == 5)
+        write(6..<11)
+        #expect(read(4) == [1, 2, 3, 4])
+        #expect(read(8) == [5, 6, 7, 8, 9, 10, 0, 0])
+        write(11..<14)
+        #expect(read(2) == [0, 0])
+
+        write(14..<50) // 39 queued: above the maximum, so skip to the newest 10
+        #expect(read(2) == [40, 41])
+        #expect(ring.count == 8)
+
+        ring.discardPending()
+        write(50..<55)
+        #expect(read(2) == [0, 0])
+    }
+
+    @Test("Stale 'not transmitting' updates during key-down do not stop microphone capture")
+    func transmitCaptureGate() {
+        var gate = TransmitCaptureGate()
+        let stop1 = gate.observe(isTransmitting: false)
+        #expect(stop1)
+        gate.begin()
+        let stop2 = gate.observe(isTransmitting: false)
+        #expect(!stop2)
+        let stop3 = gate.observe(isTransmitting: true)
+        #expect(!stop3)
+        let stop4 = gate.observe(isTransmitting: false)
+        #expect(stop4)
+        gate.begin()
+        gate.end()
+        let stop5 = gate.observe(isTransmitting: false)
+        #expect(stop5)
+    }
+
+    @Test("A recording abandoned without stop() has a recent, playable header")
+    func abandonedRecordingHeader() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("abandoned-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let recorder = WAVRecorder(maxBufferedBytes: 2_000_000)
+        try await recorder.start(at: url)
+        for i in 0..<60 { recorder.enqueue(Data(repeating: UInt8(i + 1), count: 19_200)) }
+
+        var payload: UInt32 = 0
+        for _ in 0..<200 where payload < 480_000 {
+            try await Task.sleep(for: .milliseconds(10))
+            let header = try Data(contentsOf: url).prefix(44)
+            guard header.count == 44 else { continue }
+            payload = header.suffix(4).reversed().reduce(0) { $0 << 8 | UInt32($1) }
+        }
+        #expect(payload >= 480_000)
+
+        _ = try await recorder.stop()
+        let data = try Data(contentsOf: url)
+        #expect(data.count == 44 + 60 * 19_200)
+        for i in 0..<60 { #expect(data[44 + i * 19_200] == UInt8(i + 1)) }
+    }
 }

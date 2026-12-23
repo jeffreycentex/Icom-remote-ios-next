@@ -199,7 +199,7 @@ public enum CIVCodec {
     }
 
     /// Encodes a CTCSS tone frequency in tenths of Hz (e.g. `885` for `88.5 Hz`, `1273` for `127.3 Hz`)
-    /// into Icom's 3-byte BCD format (`00 <hundreds_tens> <ones_tenths>`) per `wfview` `encodeTone`.
+    /// into Icom's 3-byte BCD format (`00 <hundreds_tens> <ones_tenths>`). Validated against wfview.
     public static func encodeCTCSSTenths(_ tenthsHz: UInt16) -> [UInt8] {
         let clamped = Int(min(max(tenthsHz, 670), 2541))
         let hundredsTens = clamped / 100

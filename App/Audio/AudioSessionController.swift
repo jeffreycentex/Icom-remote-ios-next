@@ -37,6 +37,11 @@ final class AudioSessionController {
         }
     }
 
+    /// Audio queued before playback starts, absorbing network jitter.
+    var receiveBufferMilliseconds: Int = 250 {
+        didSet { worker.setReceiveBuffer(milliseconds: receiveBufferMilliseconds) }
+    }
+
     var transmitGainDB: Double = 0.0 {
         didSet {
             let clamped = min(max(transmitGainDB, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -52,6 +57,7 @@ final class AudioSessionController {
     @ObservationIgnored nonisolated private let observerBag = ObserverTokenBag()
     @ObservationIgnored private var routeFilter = AudioRouteChangeFilter()
     @ObservationIgnored private var configurationDepth: Int = 0
+    @ObservationIgnored private var activeTransitionTask: Task<Void, Never>?
 
     init() {
         var frameCont: AsyncStream<(generation: UUID, data: Data)>.Continuation!
@@ -67,13 +73,14 @@ final class AudioSessionController {
         let cont = eventCont!
         self.worker = AudioWorker(
             frameContinuation: frameCont,
-            levelContinuation: levelCont,
-            onActiveEngineConfigurationChanged: {
-                Task { @MainActor in
-                    cont.yield(.configurationChanged)
-                }
-            }
+            levelContinuation: levelCont
         )
+        self.worker.setConfigurationChangeHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.configurationDepth == 0 else { return }
+                cont.yield(.configurationChanged)
+            }
+        }
         installNotifications()
     }
 
@@ -82,6 +89,12 @@ final class AudioSessionController {
     }
 
     func start(playbackOnly requestedPlaybackOnly: Bool = true) async {
+        await serializeTransition {
+            await self.performStart(playbackOnly: requestedPlaybackOnly)
+        }
+    }
+
+    private func performStart(playbackOnly requestedPlaybackOnly: Bool) async {
         let isBackground = UIApplication.shared.applicationState == .background
         let session = AVAudioSession.sharedInstance()
 
@@ -97,6 +110,13 @@ final class AudioSessionController {
         do {
             let initialRouteAirPlay = Self.routeIsAirPlay(session.currentRoute)
             let playbackOnly = requestedPlaybackOnly || isBackground || initialRouteAirPlay
+
+            // Tear down any running engine (and its input tap + config-change observer) BEFORE
+            // changing AVAudioSession category or awaiting activation. Otherwise CoreAudio fires
+            // AVAudioEngineConfigurationChange on the old engine during `await session.activate()`,
+            // which races with arming and can also fail `.playAndRecord -> .playback` transitions.
+            worker.stopCapture()
+            worker.stopEngine()
 
             let categoryChanged = try Self.applyCategoryIfNeeded(session: session, playbackOnly: playbackOnly)
             try? session.setPreferredSampleRate(48_000)
@@ -132,6 +152,8 @@ final class AudioSessionController {
                 )
             )
         } catch {
+            worker.stopCapture()
+            worker.stopEngine()
             isRunning = false
             microphoneAvailable = false
             routeFilter.reset()
@@ -140,6 +162,12 @@ final class AudioSessionController {
     }
 
     func stop() async {
+        await serializeTransition {
+            await self.performStop()
+        }
+    }
+
+    private func performStop() async {
         configurationDepth += 1
         defer { configurationDepth -= 1 }
 
@@ -151,6 +179,25 @@ final class AudioSessionController {
         routeFilter.reset()
         let session = AVAudioSession.sharedInstance()
         _ = try? await session.deactivate(options: [.notifyOthersOnDeactivation])
+    }
+
+    func stopForTermination() {
+        worker.stopCapture()
+        worker.stopEngine()
+        isRunning = false
+        microphoneAvailable = false
+        isPlaybackOnly = true
+        routeFilter.reset()
+    }
+
+    private func serializeTransition(_ operation: @escaping @MainActor () async -> Void) async {
+        let previous = activeTransitionTask
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        activeTransitionTask = task
+        await task.value
     }
 
     func startCapture() -> UUID {
@@ -370,23 +417,24 @@ private final class ObserverTokenBag: @unchecked Sendable {
 /// Thread-safe AVAudioEngine worker converting between hardware sample rates and 48 kHz mono PCM16LE.
 private final class AudioWorker: @unchecked Sendable {
     private let format48kMono: AVAudioFormat
-    private let rxRing = SampleRing(capacity: 48_000)
+    private let rxRing = SampleRing(capacity: 96_000)
     private let captureToken = Atomic<UInt64>(0)
     private let receiveMutedFlag = Atomic<Bool>(false)
 
     private let frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation
     private let levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
-    private let onActiveEngineConfigurationChanged: @Sendable () -> Void
 
     private let engineLock = NSLock()
     private let rxLock = NSLock()
     private let txLock = NSLock()
 
+    private var onActiveEngineConfigurationChanged: (@Sendable () -> Void)?
     private var engine: AVAudioEngine?
     private var engineHasInputTap = false
     private var engineConfigObserver: NSObjectProtocol?
     private var rxConverter: AVAudioConverter?
     private var rxTargetFormat: AVAudioFormat?
+    private var rxBufferMilliseconds = 250
 
     private var nextGenerationCounter: UInt64 = 0
     private var activeCaptureUUID: UUID?
@@ -395,8 +443,7 @@ private final class AudioWorker: @unchecked Sendable {
 
     init(
         frameContinuation: AsyncStream<(generation: UUID, data: Data)>.Continuation,
-        levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation,
-        onActiveEngineConfigurationChanged: @escaping @Sendable () -> Void
+        levelContinuation: AsyncStream<(generation: UUID, peak: Float, clipped: Bool)>.Continuation
     ) {
         self.format48kMono = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -406,7 +453,12 @@ private final class AudioWorker: @unchecked Sendable {
         )!
         self.frameContinuation = frameContinuation
         self.levelContinuation = levelContinuation
-        self.onActiveEngineConfigurationChanged = onActiveEngineConfigurationChanged
+    }
+
+    func setConfigurationChangeHandler(_ handler: @escaping @Sendable () -> Void) {
+        engineLock.withLock {
+            onActiveEngineConfigurationChanged = handler
+        }
     }
 
     deinit {
@@ -418,6 +470,19 @@ private final class AudioWorker: @unchecked Sendable {
         txLock.withLock {
             gain = TransmitAudioGain(decibels: db)
         }
+    }
+
+    func setReceiveBuffer(milliseconds: Int) {
+        let rate = rxLock.withLock {
+            rxBufferMilliseconds = milliseconds
+            return rxTargetFormat?.sampleRate ?? 48_000
+        }
+        configureJitterBuffer(milliseconds: milliseconds, sampleRate: rate)
+    }
+
+    private func configureJitterBuffer(milliseconds: Int, sampleRate: Double) {
+        let target = Int(Double(milliseconds) / 1000 * sampleRate)
+        rxRing.setJitterBuffer(target: target, maximum: target + Int(0.4 * sampleRate))
     }
 
     func setReceiveMuted(_ muted: Bool) {
@@ -472,10 +537,12 @@ private final class AudioWorker: @unchecked Sendable {
             converter = nil
         }
 
-        rxLock.withLock {
+        let bufferMilliseconds = rxLock.withLock {
             rxTargetFormat = renderFormat
             rxConverter = converter
+            return rxBufferMilliseconds
         }
+        configureJitterBuffer(milliseconds: bufferMilliseconds, sampleRate: outRate)
         rxRing.discardPending()
 
         let ring = rxRing
@@ -486,7 +553,7 @@ private final class AudioWorker: @unchecked Sendable {
             }
             let ptr = mData.assumingMemoryBound(to: Float.self)
             let count = Int(frameCount)
-            ring.read(into: ptr, count: count)
+            ring.readBuffered(into: ptr, count: count)
             list[0].mDataByteSize = UInt32(count * MemoryLayout<Float>.size)
             return noErr
         }
@@ -516,17 +583,16 @@ private final class AudioWorker: @unchecked Sendable {
         try newEngine.start()
 
         // Subscribe to configuration changes only AFTER startup succeeds, scoped strictly to `newEngine`.
-        let callback = onActiveEngineConfigurationChanged
         let token = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: newEngine,
             queue: .main
         ) { [weak self] notification in
             guard let self, let sender = notification.object as? AVAudioEngine else { return }
-            let isCurrent = self.engineLock.withLock { self.engine === sender }
-            if isCurrent {
-                callback()
+            let callback: (@Sendable () -> Void)? = self.engineLock.withLock {
+                self.engine === sender ? self.onActiveEngineConfigurationChanged : nil
             }
+            callback?()
         }
 
         engineLock.withLock {

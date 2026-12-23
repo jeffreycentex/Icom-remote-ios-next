@@ -40,5 +40,10 @@ SOFTWARE.
 
 The passcode algorithm is credited by kappanhang to W6EL.
 
+## wfview
+
+[wfview](https://wfview.org) (GPL-3.0) was used as a reference to validate
+protocol behavior. No wfview code is included.
+
 
 No third-party modem implementation is included.

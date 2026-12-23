@@ -26,7 +26,15 @@ public struct RestoreStore: Sendable {
         guard !data.isEmpty else {
             return [:]
         }
-        return try JSONDecoder().decode([String: Int].self, from: data)
+        do {
+            return try JSONDecoder().decode([String: Int].self, from: data)
+        } catch is DecodingError {
+            // Set a corrupt journal aside; failing here would block every future connect.
+            let aside = url.appendingPathExtension("corrupt")
+            try? FileManager.default.removeItem(at: aside)
+            try FileManager.default.moveItem(at: url, to: aside)
+            return [:]
+        }
     }
 
     public func originalUInt8(for key: String) throws -> UInt8? {

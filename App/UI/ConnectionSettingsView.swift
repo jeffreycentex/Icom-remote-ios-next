@@ -2,6 +2,7 @@
 import IcomAudio
 import IcomProtocol
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConnectionSettingsView: View {
     @Bindable var model: RadioAppModel
@@ -9,8 +10,14 @@ struct ConnectionSettingsView: View {
 
     @State private var draft: SavedConnection
     @State private var statusFeedback: String?
+    @State private var quickTunesFeedback: String?
+    @State private var quickTunesFeedbackIsError = false
+    @State private var exportDocument = QuickTunesDocument(data: Data())
+    @State private var showingQuickTunesExporter = false
+    @State private var showingQuickTunesImporter = false
     @State private var showingRecordingDetails = false
     @State private var confirmingStandby = false
+    @State private var confirmingClearAll = false
 
     init(model: RadioAppModel) {
         self.model = model
@@ -35,6 +42,7 @@ struct ConnectionSettingsView: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { scrollProxy in
             Form {
                 if !model.savedProfiles.isEmpty {
                     Section("Saved Radios") {
@@ -81,7 +89,7 @@ struct ConnectionSettingsView: View {
                     }
                 }
 
-                Section("Radio & Network") {
+                Section {
                     TextField("Nickname (optional, e.g. Shack 7300)", text: $draft.name)
 
                     Picker("Profile", selection: $draft.profile) {
@@ -137,10 +145,8 @@ struct ConnectionSettingsView: View {
                         Spacer()
 
                         Button("Connect") {
-                            Task {
-                                await model.connect(using: draft)
-                                dismiss()
-                            }
+                            Task { await model.connect(using: draft) }
+                            dismiss()
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!credentialsValid)
@@ -148,10 +154,8 @@ struct ConnectionSettingsView: View {
 
                     HStack {
                         Button {
-                            Task {
-                                await model.wakeAndConnect(using: draft)
-                                dismiss()
-                            }
+                            Task { await model.wakeAndConnect(using: draft) }
+                            dismiss()
                         } label: {
                             Label("Wake & Connect (LAN)", systemImage: "power")
                         }
@@ -169,13 +173,25 @@ struct ConnectionSettingsView: View {
                     }
 
                     Button("Clear All Saved Radios", role: .destructive) {
-                        do {
-                            try model.clearSavedCredentials()
-                            draft = model.savedConnection
-                            statusFeedback = "Saved radios cleared."
-                        } catch {
-                            statusFeedback = error.localizedDescription
+                        confirmingClearAll = true
+                    }
+                    .confirmationDialog(
+                        "Clear all saved radios?",
+                        isPresented: $confirmingClearAll,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Clear All", role: .destructive) {
+                            do {
+                                try model.clearSavedCredentials()
+                                draft = model.savedConnection
+                                statusFeedback = "Saved radios cleared."
+                            } catch {
+                                statusFeedback = error.localizedDescription
+                            }
                         }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Removes every saved radio and its password from this device.")
                     }
 
                     if let statusFeedback {
@@ -183,9 +199,13 @@ struct ConnectionSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                } header: {
+                    Text("Radio & Network")
+                } footer: {
+                    Text("Icom's network protocol isn't encrypted. Use it on your home network or a VPN such as Tailscale, and never forward ports 50001–50003 to the internet.")
                 }
 
-                if draft.profile == .ic705 || model.savedConnection.profile == .ic705 {
+                if draft.profile == .ic705 || model.radioProfile == .ic705 {
                     Section("IC-705 Supply") {
                         Picker("Power Source", selection: $model.ic705PowerSource) {
                             ForEach(IC705PowerSource.allCases, id: \.self) { source in
@@ -204,6 +224,55 @@ struct ConnectionSettingsView: View {
                     Text("Prevents auto-lock while connecting or connected. Turn off to let the screen lock while listening in the background.")
                 }
 
+                Section {
+                    Picker("Receive Buffer", selection: $model.receiveBuffer) {
+                        ForEach(ReceiveBufferSize.allCases) { size in
+                            Text(size.label).tag(size)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("Receive Buffer")
+                } footer: {
+                    Text("Queues \(model.receiveBuffer.rawValue) ms of audio. Choose High if audio breaks up over a VPN or cellular, Low for the least delay at home.")
+                }
+
+                Section {
+                    Button {
+                        do {
+                            let data = try model.exportQuickSetsJSON()
+                            exportDocument = QuickTunesDocument(data: data)
+                            showingQuickTunesExporter = true
+                            quickTunesFeedback = nil
+                            quickTunesFeedbackIsError = false
+                        } catch {
+                            quickTunesFeedback = "Export failed: \(error.localizedDescription)"
+                            quickTunesFeedbackIsError = true
+                        }
+                    } label: {
+                        Label("Export Quick Tunes…", systemImage: "square.and.arrow.up")
+                    }
+
+                    Button {
+                        showingQuickTunesImporter = true
+                        quickTunesFeedback = nil
+                        quickTunesFeedbackIsError = false
+                    } label: {
+                        Label("Import Quick Tunes…", systemImage: "square.and.arrow.down")
+                    }
+
+                    if let quickTunesFeedback {
+                        Text(quickTunesFeedback)
+                            .font(.caption)
+                            .foregroundStyle(quickTunesFeedbackIsError ? .red : .secondary)
+                    }
+                } header: {
+                    Text("Quick Tunes")
+                } footer: {
+                    Text("Export your \(model.quickSets.count) Quick Tune presets to a JSON file or import them from a file.")
+                }
+                .id("settingsQuickTunesSection")
+
                 Section("Modulation Paths") {
                     let activeProfile = draft.profile
                     Toggle("Manage DATA MOD", isOn: Binding(
@@ -215,7 +284,7 @@ struct ConnectionSettingsView: View {
                     HStack {
                         Text("DATA MOD Source")
                         Spacer()
-                        Text(model.savedConnection.profile.sourceName(for: model.state.dataModSource))
+                        Text(model.radioProfile.sourceName(for: model.state.dataModSource))
                             .foregroundStyle(.secondary)
                     }
                     Picker("DATA MOD Restore", selection: Binding(
@@ -238,7 +307,7 @@ struct ConnectionSettingsView: View {
                     HStack {
                         Text("DATA OFF MOD Source")
                         Spacer()
-                        Text(model.savedConnection.profile.sourceName(for: model.state.voiceModSource))
+                        Text(model.radioProfile.sourceName(for: model.state.voiceModSource))
                             .foregroundStyle(.secondary)
                     }
                     Picker("DATA OFF MOD Restore", selection: Binding(
@@ -295,12 +364,61 @@ struct ConnectionSettingsView: View {
                         }
                     }
                 }
+
+                Section("About") {
+                    NavigationLink("Licenses") { LicensesView() }
+                }
             }
-            .navigationTitle("Connection & Audio")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .fileExporter(
+                isPresented: $showingQuickTunesExporter,
+                document: exportDocument,
+                contentType: .json,
+                defaultFilename: "IcomRemote-QuickTunes"
+            ) { result in
+                switch result {
+                case .success(let url):
+                    quickTunesFeedback = "Exported \(model.quickSets.count) Quick Tunes to \(url.lastPathComponent)."
+                    quickTunesFeedbackIsError = false
+                case .failure(let error):
+                    if (error as NSError).code != NSUserCancelledError {
+                        quickTunesFeedback = "Export failed: \(error.localizedDescription)"
+                        quickTunesFeedbackIsError = true
+                    }
+                }
+            }
+            .fileImporter(
+                isPresented: $showingQuickTunesImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessed { url.stopAccessingSecurityScopedResource() }
+                    }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        let summary = try model.importQuickSetsJSON(data)
+                        quickTunesFeedback = summary
+                        quickTunesFeedbackIsError = false
+                    } catch {
+                        quickTunesFeedback = "Import failed: \(error.localizedDescription)"
+                        quickTunesFeedbackIsError = true
+                    }
+                case .failure(let error):
+                    if (error as NSError).code != NSUserCancelledError {
+                        quickTunesFeedback = "Import failed: \(error.localizedDescription)"
+                        quickTunesFeedbackIsError = true
+                    }
                 }
             }
             .confirmationDialog(
@@ -321,6 +439,38 @@ struct ConnectionSettingsView: View {
             .sheet(isPresented: $showingRecordingDetails) {
                 RecordingDetailsView(model: model)
             }
+            #if DEBUG
+            .onAppear {
+                if ProcessInfo.processInfo.arguments.contains("-screenshotSettingsBottom") {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        scrollProxy.scrollTo("settingsQuickTunesSection", anchor: .top)
+                    }
+                }
+            }
+            #endif
+            }
         }
+    }
+}
+
+private struct QuickTunesDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }
