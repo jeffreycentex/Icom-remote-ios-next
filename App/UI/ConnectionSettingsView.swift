@@ -15,13 +15,19 @@ struct ConnectionSettingsView: View {
     @State private var exportDocument = QuickTunesDocument(data: Data())
     @State private var showingQuickTunesExporter = false
     @State private var showingQuickTunesImporter = false
-    @State private var showingRecordingDetails = false
     @State private var confirmingStandby = false
     @State private var confirmingClearAll = false
 
     init(model: RadioAppModel) {
         self.model = model
         self._draft = State(initialValue: model.savedConnection)
+    }
+
+    private static var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
     }
 
     private var usernameIssue: String? {
@@ -217,11 +223,14 @@ struct ConnectionSettingsView: View {
                 }
 
                 Section {
+                    Picker("Theme", selection: $model.themeID) {
+                        ForEach(Theme.all) { Text($0.label).tag($0.id) }
+                    }
                     Toggle("Keep Screen Awake", isOn: $model.keepScreenAwake)
                 } header: {
                     Text("Display")
                 } footer: {
-                    Text("Prevents auto-lock while connecting or connected. Turn off to let the screen lock while listening in the background.")
+                    Text("Keep Screen Awake prevents auto-lock while connecting or connected. Turn off to let the screen lock while listening in the background.")
                 }
 
                 Section {
@@ -349,23 +358,15 @@ struct ConnectionSettingsView: View {
                         ProgressView(value: Double(min(max(model.micPeakLevel, 0), 1)))
                             .tint(model.micClipped ? .red : .accentColor)
                     }
-
-                    Button {
-                        showingRecordingDetails = true
-                    } label: {
-                        HStack {
-                            Label("Recording & Export", systemImage: "waveform")
-                            Spacer()
-                            if let folder = model.recording.recordingFolderName {
-                                Text(folder)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
                 }
 
                 Section("About") {
+                    NavigationLink {
+                        LogView(model: model)
+                    } label: {
+                        Text("Log").badge(model.unreadErrorCount)
+                    }
+                    LabeledContent("Version", value: Self.versionText)
                     NavigationLink("Licenses") { LicensesView() }
                 }
             }
@@ -435,9 +436,6 @@ struct ConnectionSettingsView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Sends CI-V power-off (18 00) and disconnects this session.")
-            }
-            .sheet(isPresented: $showingRecordingDetails) {
-                RecordingDetailsView(model: model)
             }
             #if DEBUG
             .onAppear {

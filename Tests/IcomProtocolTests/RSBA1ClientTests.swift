@@ -1108,6 +1108,44 @@ extension RSBA1ClientTests {
         #expect(await client.currentState().phase == .disconnected)
     }
 
+    @Test("IF filter width follows the radio, mode and filter")
+    func filterWidth() async throws {
+        var state = RadioState()
+        #expect(state.filterWidthText == nil)
+        state.filterWidthIndex = 9
+        #expect(state.filterWidthText == "500 Hz")
+        state.filterWidthIndex = 28
+        #expect(state.filterWidthText == "2.4 kHz")
+        state.filterWidthIndex = 40
+        #expect(state.filterWidthText == "3.6 kHz")
+        state.mode = .am
+        state.filterWidthIndex = 44
+        #expect(state.filterWidthText == "9 kHz")
+        state.mode = .fm
+        state.filter = 3
+        #expect(state.filterWidthText == "7 kHz")
+        state.mode = .wfm
+        #expect(state.filterWidthText == nil)
+
+        let radio = SimulatedRSBA1Radio()
+        let client = await makeClient(radio, timing: makeTiming())
+        try await client.connect(config: makeConfig())
+        #expect(await client.currentState().filterWidthHz == 2_400)
+
+        await radio.setFilterWidthBCD(0x09)
+        try await client.setOperatingMode(.cw, dataMode: false, filter: 2)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await client.currentState().filterWidthHz == 500)
+
+        // FM widths are fixed, and asking for one would be rejected.
+        try await client.setOperatingMode(.fm, dataMode: false, filter: 1)
+        let sent = await radio.capturedCIVCommands.count
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await client.currentState().filterWidthHz == 15_000)
+        #expect(await !radio.capturedCIVCommands.dropFirst(sent).contains([0x1A, 0x03]))
+        await client.disconnect()
+    }
+
     @Test("Tuning is limited to published receive coverage")
     func receiveCoverage() async throws {
         let ic705 = RadioProfile.ic705
@@ -1120,8 +1158,6 @@ extension RSBA1ClientTests {
         #expect(ic705.step(199_975_000, by: .khz25, direction: 1) == 400_000_000)
         #expect(ic705.step(400_000_000, by: .khz25, direction: -1) == 199_975_000)
         #expect(ic705.step(470_000_000, by: .khz25, direction: 1) == 470_000_000)
-        #expect(FrequencyInput.displayMHz(7_074_500) == "7.074500")
-        #expect(FrequencyInput.displayMHz(0) == "0.000000")
 
         let radio = SimulatedRSBA1Radio(advertisedName: "IC-705", advertisedCIVAddress: 0xA4)
         let client = await makeClient(radio, timing: makeTiming())
@@ -1181,6 +1217,8 @@ private actor SimulatedRSBA1Radio {
     var toneTenthsHz: UInt16 = 885
     var splitDuplexByte: UInt8 = 0x00
     var ovfByte: UInt8 = 0x00
+    var filterWidthBCD: UInt8 = 0x28
+    func setFilterWidthBCD(_ value: UInt8) { filterWidthBCD = value }
     var isPoweredOn: Bool
     var civDroppedUntilRehandshake = false
     private var isOffline = false
@@ -1526,6 +1564,9 @@ private actor SimulatedRSBA1Radio {
         case 0x11 where cmd.count >= 2:
             attenuatorByte = cmd[1]
             return [0xFB]
+        case 0x1A where cmd.count == 2 && cmd[1] == 0x03:
+            // Fixed-width modes reject the query.
+            return modeCode == 0x05 || modeCode == 0x06 ? [0xFA] : [0x1A, 0x03, filterWidthBCD]
         case 0x1A where cmd.count == 2 && cmd[1] == 0x09:
             return [0x1A, 0x09, ovfByte]
         case 0x1B where cmd.count == 2 && (cmd[1] == 0x00 || cmd[1] == 0x01):

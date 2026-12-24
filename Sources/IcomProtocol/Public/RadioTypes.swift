@@ -213,6 +213,25 @@ public enum RadioMode: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// IF width in Hz for a `1A 03` index, or nil when the radio doesn't use `1A 03` in that mode.
+    static func filterWidthHz(forCIVCode code: UInt8, index: Int) -> Int? {
+        switch code {
+        case 0x00, 0x01, 0x03, 0x04, 0x07, 0x08: // SSB, CW, RTTY
+            guard (0...40).contains(index) else { return nil }
+            return index < 10 ? 50 * (index + 1) : 600 + 100 * (index - 10)
+        case 0x02: // AM
+            guard (0...49).contains(index) else { return nil }
+            return 200 * (index + 1)
+        default:
+            return nil
+        }
+    }
+
+    /// Whether `1A 03` can be read in this mode. FM widths are fixed; the radio rejects the query.
+    static func hasAdjustableWidth(civCode code: UInt8) -> Bool {
+        filterWidthHz(forCIVCode: code, index: 0) != nil
+    }
+
     public static func displayName(forCIVCode code: UInt8) -> String {
         switch code {
         case 0x00: "LSB"
@@ -419,6 +438,8 @@ public struct RadioState: Equatable, Sendable {
     public var unsupportedModeCode: UInt8? = nil
     public var dataMode: Bool = false
     public var filter: Int = 1
+    /// Raw `1A 03` IF width index for the current mode and filter; nil until the radio reports it.
+    public var filterWidthIndex: Int? = nil
     public var preamp: PreampMode = .off
     public var attenuatorEnabled: Bool = false
     public var noiseBlankerEnabled: Bool = false
@@ -458,6 +479,24 @@ public struct RadioState: Equatable, Sendable {
     public var statusMessage: String = "Disconnected"
 
     public init() {}
+
+    var modeCIVCode: UInt8 { unsupportedModeCode ?? mode.civCode }
+
+    /// Passband of the selected filter, or nil if unknown.
+    public var filterWidthHz: Int? {
+        if unsupportedModeCode == nil && mode == .fm {
+            return [1: 15_000, 2: 10_000, 3: 7_000][filter]
+        }
+        return filterWidthIndex.flatMap { RadioMode.filterWidthHz(forCIVCode: modeCIVCode, index: $0) }
+    }
+
+    /// e.g. "500 Hz", "2.4 kHz"; nil if unknown.
+    public var filterWidthText: String? {
+        guard let hz = filterWidthHz else { return nil }
+        if hz < 1_000 { return "\(hz) Hz" }
+        let tenths = hz % 1_000 / 100
+        return tenths == 0 ? "\(hz / 1_000) kHz" : "\(hz / 1_000).\(tenths) kHz"
+    }
 
     public var operatingModeDisplay: String {
         if let code = unsupportedModeCode {

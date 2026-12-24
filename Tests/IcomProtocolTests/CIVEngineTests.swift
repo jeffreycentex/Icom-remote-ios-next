@@ -555,11 +555,11 @@ struct CIVEngineTests {
     @Test("FrequencyInput displayKHz, rangeText, parseUserInput, and grid-aligned stepping")
     func frequencyDisplayParseAndStep() {
         // Fixed-format display with thousands grouping and 3 decimals
-        #expect(FrequencyInput.displayKHz(0) == "0.000")
-        #expect(FrequencyInput.displayKHz(500_000) == "500.000")
-        #expect(FrequencyInput.displayKHz(7_074_500) == "7,074.500")
-        #expect(FrequencyInput.displayKHz(10_000_000) == "10,000.000")
-        #expect(FrequencyInput.displayKHz(144_200_125) == "144,200.125")
+        #expect(FrequencyInput.displayKHz(0) == "0.00")
+        #expect(FrequencyInput.displayKHz(500_000) == "500.00")
+        #expect(FrequencyInput.displayKHz(7_074_500) == "7,074.50")
+        #expect(FrequencyInput.displayKHz(10_000_000) == "10,000.00")
+        #expect(FrequencyInput.displayKHz(144_200_059) == "144,200.05")
 
         // Radio-profile range text
         #expect(

@@ -32,9 +32,21 @@ final class AudioSessionController {
     private(set) var currentRouteDescription: String = "Speaker"
 
     var isReceiveMuted: Bool = false {
-        didSet {
-            worker.setReceiveMuted(isReceiveMuted)
-        }
+        didSet { syncReceiveMute() }
+    }
+
+    /// Silences the radio while a recording plays, leaving the user's own mute setting alone.
+    var isPlayingRecording: Bool = false {
+        didSet { syncReceiveMute() }
+    }
+
+    private func syncReceiveMute() {
+        worker.setReceiveMuted(isReceiveMuted || isPlayingRecording)
+    }
+
+    /// 0...1. Affects only what is heard, not recordings.
+    var receiveVolume: Double = 1 {
+        didSet { worker.setReceiveVolume(receiveVolume) }
     }
 
     /// Audio queued before playback starts, absorbing network jitter.
@@ -179,6 +191,16 @@ final class AudioSessionController {
         routeFilter.reset()
         let session = AVAudioSession.sharedInstance()
         _ = try? await session.deactivate(options: [.notifyOthersOnDeactivation])
+    }
+
+    /// Lets a recording play while no radio session is using the audio session.
+    func activateForRecordingPlayback() async {
+        await serializeTransition {
+            guard !self.isRunning else { return }
+            let session = AVAudioSession.sharedInstance()
+            _ = try? Self.applyCategoryIfNeeded(session: session, playbackOnly: true)
+            _ = try? await session.activate(options: [])
+        }
     }
 
     func stopForTermination() {
@@ -431,6 +453,7 @@ private final class AudioWorker: @unchecked Sendable {
     private var onActiveEngineConfigurationChanged: (@Sendable () -> Void)?
     private var engine: AVAudioEngine?
     private var engineHasInputTap = false
+    private var receiveGain: Float = 1
     private var engineConfigObserver: NSObjectProtocol?
     private var rxConverter: AVAudioConverter?
     private var rxTargetFormat: AVAudioFormat?
@@ -489,6 +512,15 @@ private final class AudioWorker: @unchecked Sendable {
         receiveMutedFlag.store(muted, ordering: .releasing)
         if muted {
             rxRing.discardPending()
+        }
+    }
+
+    func setReceiveVolume(_ volume: Double) {
+        // Squared, so the slider's steps sound roughly even.
+        let gain = Float(volume * volume)
+        engineLock.withLock {
+            receiveGain = gain
+            engine?.mainMixerNode.outputVolume = gain
         }
     }
 
@@ -579,6 +611,7 @@ private final class AudioWorker: @unchecked Sendable {
             }
         }
 
+        newEngine.mainMixerNode.outputVolume = engineLock.withLock { receiveGain }
         newEngine.prepare()
         try newEngine.start()
 
@@ -597,6 +630,7 @@ private final class AudioWorker: @unchecked Sendable {
 
         engineLock.withLock {
             engine = newEngine
+            newEngine.mainMixerNode.outputVolume = receiveGain
             engineHasInputTap = installedInputTap
             engineConfigObserver = token
         }

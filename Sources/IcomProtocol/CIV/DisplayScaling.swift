@@ -104,22 +104,11 @@ public enum FrequencyInput {
         formatScaled(hz, scale: 1_000_000, width: 6)
     }
 
-    /// Fixed-format kHz readout with 3 decimals and thousands grouping:
-    /// 10_000_000 Hz → "10,000.000", 7_074_500 Hz → "7,074.500".
+    /// Fixed-format kHz readout to 10 Hz, truncated like the radio's own display:
+    /// 14_074_000 Hz → "14,074.00", 145_500_000 Hz → "145,500.00".
     public static func displayKHz(_ hz: UInt64) -> String {
-        let whole = hz / 1_000
-        let fraction = hz % 1_000
-        let fractionText = String(fraction)
-        let paddedFraction = fractionText.count < 3
-            ? String(repeating: "0", count: 3 - fractionText.count) + fractionText
-            : fractionText
-        return "\(groupThousands(whole)).\(paddedFraction)"
-    }
-
-    /// Fixed-format MHz readout with six decimals: 7_074_500 Hz → "7.074500".
-    public static func displayMHz(_ hz: UInt64) -> String {
-        let fraction = String(hz % 1_000_000)
-        return "\(hz / 1_000_000)." + String(repeating: "0", count: 6 - fraction.count) + fraction
+        let fraction = hz % 1_000 / 10
+        return "\(groupThousands(hz / 1_000)).\(fraction < 10 ? "0" : "")\(fraction)"
     }
 
     /// Compact range description in kHz, e.g. "30–74800 kHz".

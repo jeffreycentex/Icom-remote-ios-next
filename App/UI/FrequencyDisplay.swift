@@ -2,8 +2,8 @@
 import IcomProtocol
 import SwiftUI
 
-/// MHz readout between − / + step buttons. Tapping it opens a keypad limited to what the
-/// radio can receive. The tuning step and VFO/Split/Repeater badge sit below.
+/// kHz readout between − / + step buttons. Tapping it opens a keypad limited to what the
+/// radio can receive. The tuning step, filter width and VFO/Split/Repeater badge sit below.
 struct FrequencyDisplay: View {
     @Bindable var model: RadioAppModel
     let isCompact: Bool
@@ -11,13 +11,14 @@ struct FrequencyDisplay: View {
 
     @State private var showsKeypad = false
     @State private var stepCount = 0
+    @Environment(\.theme) private var theme
     @ScaledMetric private var digitSize: CGFloat
 
     init(model: RadioAppModel, isCompact: Bool = false, onShowVFO: @escaping () -> Void) {
         self.model = model
         self.isCompact = isCompact
         self.onShowVFO = onShowVFO
-        _digitSize = ScaledMetric(wrappedValue: isCompact ? 34 : 40, relativeTo: .largeTitle)
+        _digitSize = ScaledMetric(wrappedValue: isCompact ? 44 : 48, relativeTo: .largeTitle)
     }
 
     private var enabled: Bool { model.state.phase.hasOpenSession }
@@ -25,7 +26,7 @@ struct FrequencyDisplay: View {
     private var canStep: Bool { enabled && frequencyHz > 0 }
 
     var body: some View {
-        VStack(spacing: isCompact ? 6 : 10) {
+        VStack(spacing: isCompact ? 5 : 7) {
             HStack(spacing: 10) {
                 stepButton("minus", direction: -1)
                 readout
@@ -33,12 +34,9 @@ struct FrequencyDisplay: View {
             }
             HStack(spacing: 8) {
                 stepMenu
-                if let unsupported = model.state.unsupportedModeCode {
-                    Text(RadioMode.displayName(forCIVCode: unsupported))
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                }
-                Spacer(minLength: 8)
+                Spacer(minLength: 0)
+                widthLabel
+                Spacer(minLength: 0)
                 vfoButton
             }
         }
@@ -50,23 +48,18 @@ struct FrequencyDisplay: View {
 
     private var readout: some View {
         Button { showsKeypad = true } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(frequencyHz > 0 ? FrequencyInput.displayMHz(frequencyHz) : "—")
-                    .font(.system(size: digitSize, weight: .medium, design: .monospaced))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-                    .contentTransition(.numericText())
-                Text("MHz")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-            }
+            Text(frequencyHz > 0 ? FrequencyInput.displayKHz(frequencyHz) : "—")
+                .font(.system(size: digitSize, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .contentTransition(.numericText())
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(
-            frequencyHz > 0 ? "Frequency \(FrequencyInput.megahertz(frequencyHz)) megahertz" : "Frequency unavailable"
+            frequencyHz > 0 ? "Frequency \(FrequencyInput.kilohertz(frequencyHz)) kilohertz" : "Frequency unavailable"
         )
         .accessibilityHint(enabled ? "Opens a keypad" : "")
         .popover(isPresented: $showsKeypad) {
@@ -74,6 +67,7 @@ struct FrequencyDisplay: View {
                 showsKeypad = false
                 Task { await model.setFrequencyHz(hz) }
             }
+            .themed(theme)
             .presentationCompactAdaptation(.popover)
         }
     }
@@ -85,7 +79,7 @@ struct FrequencyDisplay: View {
         } label: {
             Image(systemName: symbol)
                 .font(.title3.weight(.semibold))
-                .frame(width: 34, height: 34)
+                .frame(width: 28, height: 34)
         }
         .buttonStyle(.bordered)
         .tint(.primary)
@@ -93,6 +87,26 @@ struct FrequencyDisplay: View {
         .buttonRepeatBehavior(.enabled)
         .disabled(!canStep)
         .accessibilityLabel("\(direction > 0 ? "Up" : "Down") \(model.tuningStep.label)")
+    }
+
+    /// The passband of the selected filter, after the mode's name if the picker can't show it.
+    private var widthLabel: some View {
+        HStack(spacing: 5) {
+            if let unsupported = model.state.unsupportedModeCode {
+                Text(RadioMode.displayName(forCIVCode: unsupported))
+                    .fontWeight(.bold)
+                    .foregroundStyle(.orange)
+            }
+            Text("Width " + ((enabled ? model.state.filterWidthText : nil) ?? "—"))
+                .monospacedDigit()
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Filter width")
+        .accessibilityValue(model.state.filterWidthText ?? "Unknown")
     }
 
     private var stepMenu: some View {
@@ -104,13 +118,10 @@ struct FrequencyDisplay: View {
             }
         } label: {
             Label("Step \(model.tuningStep.label)", systemImage: "ruler")
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .lineLimit(1)
+                .labelStyle(.titleOnly)
         }
-        .buttonStyle(.bordered)
-        .tint(.primary)
-        .foregroundStyle(.primary)
-        .controlSize(.small)
+        .menuStyle(.button)
+        .buttonStyle(ChipStyle())
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("Tuning step \(model.tuningStep.label)")
     }
@@ -123,11 +134,8 @@ struct FrequencyDisplay: View {
                     .font(.caption2.weight(.bold))
             }
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
+        .buttonStyle(ChipStyle(isOn: model.state.hasNonDefaultVFOSplitOrTone, onColor: .orange))
         .fixedSize(horizontal: true, vertical: false)
-        .tint(model.state.hasNonDefaultVFOSplitOrTone ? .orange : .secondary.opacity(0.25))
-        .foregroundStyle(model.state.hasNonDefaultVFOSplitOrTone ? .white : .primary)
         .disabled(!enabled)
         .accessibilityLabel("VFO, Split, and Repeater")
     }
@@ -212,14 +220,15 @@ private struct FrequencyKeypad: View {
 private struct KeypadKeyStyle: ButtonStyle {
     var isProminent = false
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.theme) private var theme
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.title3.weight(.medium))
-            .foregroundStyle(isProminent ? Color.white : Color.primary)
+            .foregroundStyle(isProminent ? theme.accentText : theme.text)
             .frame(maxWidth: .infinity, minHeight: 42)
             .background(
-                isProminent ? Color.accentColor : Color.secondary.opacity(0.18),
+                isProminent ? theme.accent : theme.control,
                 in: RoundedRectangle(cornerRadius: 9)
             )
             .contentShape(Rectangle())

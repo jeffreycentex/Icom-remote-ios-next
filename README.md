@@ -17,7 +17,7 @@ The codebase enforces strict Swift 6 concurrency (`SWIFT_STRICT_CONCURRENCY = co
 3. **Reactive iOS 27.2 Presentation & Audio (`Sources/IcomAudio`, `App`, `Shared`, `RadioActivity`)**
    - `AudioSessionController` & `IcomAudio`: Playback-first `.playback` receive audio (seamlessly surviving screen lock, background listening, and orientation/fold changes) that promotes to `.playAndRecord` only when **Arm voice** is enabled; lock-free SPSC `SampleRing` with an adjustable jitter buffer (100/250/500 ms), 48 kHz resampling, `-12...+6 dB` software TX microphone gain with peak/clipping feedback, iOS 27.2 typed audio interruption/resumption handling, Bluetooth HFP/A2DP, and RX-only AirPlay routing.
    - `RecordingCoordinator` & `WAVRecorder`: 48 kHz mono PCM16 WAV recording with security-scoped Files/iCloud Drive folder bookmarks, Live Activity Lock Screen / Dynamic Island status, and Siri/App Shortcuts.
-   - `RadioAppModel` & SwiftUI Views: Swift 6 `@Observable` / `@Bindable` adaptive UI supporting both the two-column iPhone Duo inner display and compact bottom-pinned outer/narrow layouts, with a MHz `FrequencyDisplay` whose keypad, step buttons and Quick Tunes accept only frequencies the radio receives, configurable **Keep Screen Awake** in Connection Settings, and zero protocol logic in views.
+   - `RadioAppModel` & SwiftUI Views: Swift 6 `@Observable` / `@Bindable` adaptive UI supporting both the two-column iPhone Duo inner display and compact bottom-pinned outer/narrow layouts, with a kHz `FrequencyDisplay` whose keypad, step buttons and Quick Tunes accept only frequencies the radio receives, configurable **Keep Screen Awake** in Connection Settings, and zero protocol logic in views.
 
 ## Safety & PTT Unlock Gate
 

@@ -603,8 +603,16 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         state.unsupportedModeCode = nil
         state.dataMode = effectiveDataMode
         state.filter = filter
+        state.filterWidthIndex = nil
         disarmIfVoicePathInvalid()
         publishState()
+        await requestFilterWidth()
+    }
+
+    /// Asks for the IF width; the reply arrives through `handleInboundCIVFrame`.
+    private func requestFilterWidth() async {
+        guard RadioMode.hasAdjustableWidth(civCode: state.modeCIVCode) else { return }
+        try? await sendCIVFireAndForget([0x1A, 0x03])
     }
 
     public func setPreamp(_ mode: PreampMode) async throws {
@@ -723,6 +731,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         _ = try? await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
         disarmIfVoicePathInvalid()
         publishState()
+        await requestFilterWidth()
     }
 
     public func equalizeVFOs() async throws {
@@ -742,6 +751,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         _ = try? await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
         disarmIfVoicePathInvalid()
         publishState()
+        await requestFilterWidth()
     }
 
     public func setSplitDuplex(_ mode: SplitDuplexMode) async throws {
@@ -1403,6 +1413,8 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         let prevUnsupported = state.unsupportedModeCode
         let prevVoiceSupported = (state.unsupportedModeCode == nil) && state.mode.supportsVoicePTT
         let prevDataMode = state.dataMode
+        let prevModeCode = state.modeCIVCode
+        let prevFilter = state.filter
         var changed = false
 
         switch frame.command {
@@ -1452,6 +1464,12 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             let att = frame.payload[idx + 1] != 0
             if state.attenuatorEnabled != att {
                 state.attenuatorEnabled = att
+                changed = true
+            }
+        case 0x1A where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x03:
+            let index = CIVCodec.decodeBCDByte(frame.payload[idx + 2])
+            if state.filterWidthIndex != index {
+                state.filterWidthIndex = index
                 changed = true
             }
         case 0x1A where frame.payload.count >= 3 && frame.payload[idx + 1] == 0x06:
@@ -1574,6 +1592,11 @@ public actor RSBA1ClientActor: RadioClientProtocol {
             }
         default:
             break
+        }
+
+        // The width belongs to the old mode and filter; the next poll reads the new one.
+        if state.modeCIVCode != prevModeCode || state.filter != prevFilter || state.dataMode != prevDataMode {
+            state.filterWidthIndex = nil
         }
 
         let nowVoiceSupported = (state.unsupportedModeCode == nil) && state.mode.supportsVoicePTT
@@ -1764,7 +1787,7 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         guard state.phase.hasOpenSession, let engine = civEngine else { return }
         guard !(await engine.hasPendingTransaction) else { return }
 
-        let commands: [[UInt8]]
+        var commands: [[UInt8]]
         if state.phase == .transmitting || state.phase == .tuning {
             commands = [[0x15, 0x11], [0x15, 0x12], [0x1C, 0x00]]
         } else {
@@ -1783,6 +1806,9 @@ public actor RSBA1ClientActor: RadioClientProtocol {
                     [0x15, 0x02], [0x1A, 0x09], [0x03], [0x1C, 0x00],
                     [0x16, 0x02], [0x16, 0x22], [0x16, 0x40], [0x16, 0x41], [0x16, 0x44], [0x0F]
                 ]
+                if RadioMode.hasAdjustableWidth(civCode: state.modeCIVCode) {
+                    commands.append([0x1A, 0x03])
+                }
             } else {
                 commands = [[0x15, 0x02], [0x1A, 0x09], [0x03], [0x1C, 0x00]]
             }
@@ -1816,6 +1842,9 @@ public actor RSBA1ClientActor: RadioClientProtocol {
         }
         _ = try await executeCIV([0x04]) { $0.command == 0x04 || $0.command == 0x01 }
         _ = try await executeCIV([0x1A, 0x06]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x06) }
+        if RadioMode.hasAdjustableWidth(civCode: state.modeCIVCode) {
+            _ = try? await executeCIV([0x1A, 0x03]) { Self.isSubcommandReply($0, command: 0x1A, sub: 0x03) }
+        }
         _ = try await executeCIV([0x1C, 0x00]) { Self.isSubcommandReply($0, command: 0x1C, sub: 0x00) }
         _ = try await executeCIV([0x14, 0x0A]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x0A) }
         _ = try? await executeCIV([0x14, 0x02]) { Self.isSubcommandReply($0, command: 0x14, sub: 0x02) }

@@ -23,7 +23,13 @@ All notable changes to **Icom Remote Next** are documented in this file.
 - Recording stops and is saved when the link drops.
 
 ### Tuning & Interface
-- New MHz frequency display and keypad. Tuning, stepping and Quick Tunes are limited to each radio's receive coverage, including the IC-705's 200–400 MHz gap.
+- New header with the radio, connection status, Connect, Recordings and Settings. Standby is now only in Settings; Wake still appears when disconnected.
+- The frequency shows in kHz to 10 Hz (`14,074.00`), with the selected filter's width, read from the radio, below it.
+- Modes and filters use segmented pickers.
+- Record, mute, a new receive volume and the output picker share one row under the tune buttons. Volume doesn't affect recordings.
+- Recordings can be played, shared and deleted in the app. Playback mutes the radio and locks PTT.
+- Added 11 color themes. The log moved to Settings, which also shows the app version.
+- New frequency keypad. Tuning, stepping and Quick Tunes are limited to each radio's receive coverage, including the IC-705's 200–400 MHz gap.
 - A Quick Tune no longer changes the mode when its frequency was rejected.
 - Error messages can be dismissed, and clear themselves while connected.
 - Connect becomes Cancel while connecting. Tunes can be cancelled while transmitting.

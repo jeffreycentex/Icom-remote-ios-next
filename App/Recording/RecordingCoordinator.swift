@@ -21,7 +21,8 @@ final class RecordingCoordinator {
     private(set) var recordingError: String?
     private(set) var recordingFolderName: String?
     var showFolderPicker: Bool = false
-    private(set) var lastRecordingURL: URL?
+    /// The file being written or finalized.
+    private(set) var activeRecordingURL: URL?
     private(set) var failedExports: [URL] = []
 
     @ObservationIgnored private var folderBookmark: Data?
@@ -58,6 +59,7 @@ final class RecordingCoordinator {
         do {
             let url = try RecordingFiles.localURL(frequencyHz: frequencyHz, mode: mode)
             try await recorder.start(at: url)
+            activeRecordingURL = url
             isRecording = true
             recordingSeconds = 0
             recordingStartDate = .now
@@ -76,19 +78,20 @@ final class RecordingCoordinator {
         taskHolder.cancelTimer()
         recordingStartDate = nil
         isSaving = true
-        defer { isSaving = false }
+        defer {
+            isSaving = false
+            activeRecordingURL = nil
+        }
 
         do {
             guard let result = try await recorder.stop() else {
                 recordingMessage = nil
                 return
             }
-            lastRecordingURL = result.url
             let durationText = Self.formatDuration(result.duration)
             if let bookmark = folderBookmark {
                 do {
                     let exported = try await RecordingFiles.copyToSelectedFolder(local: result.url, bookmark: bookmark)
-                    lastRecordingURL = exported
                     recordingMessage = "Saved \(exported.lastPathComponent) (\(durationText))"
                 } catch {
                     failedExports.append(result.url)
@@ -136,8 +139,7 @@ final class RecordingCoordinator {
 
         for localURL in failedExports {
             do {
-                let exported = try await RecordingFiles.copyToSelectedFolder(local: localURL, bookmark: bookmark)
-                lastRecordingURL = exported
+                _ = try await RecordingFiles.copyToSelectedFolder(local: localURL, bookmark: bookmark)
                 exportedCount += 1
             } catch {
                 remaining.append(localURL)
@@ -151,6 +153,12 @@ final class RecordingCoordinator {
         if exportedCount > 0 && remaining.isEmpty {
             recordingMessage = "Exported \(exportedCount) recording(s) to \(recordingFolderName ?? "folder")"
         }
+    }
+
+    func delete(_ url: URL) throws {
+        try FileManager.default.removeItem(at: url)
+        failedExports.removeAll { $0.lastPathComponent == url.lastPathComponent }
+        persistFailedExports()
     }
 
     private func loadPersistedFailedExports() {

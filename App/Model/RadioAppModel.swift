@@ -110,6 +110,8 @@ final class RadioAppModel {
     private static let txGainKey = "icom.audio.transmitGainDB"
     private static let tuningStepKey = "icom.vfo.tuningStepHz"
     private static let receiveBufferKey = "icom.audio.receiveBufferMs"
+    private static let receiveVolumeKey = "icom.audio.receiveVolume"
+    private static let themeKey = "icom.display.theme"
     private static let keepScreenAwakeKey = "icom.display.keepScreenAwake"
     private static let manageDataModKey = "icom.mod.manageData"
     private static let manageVoiceModKey = "icom.mod.manageVoice"
@@ -155,6 +157,16 @@ final class RadioAppModel {
             audio.receiveBufferMilliseconds = receiveBuffer.rawValue
         }
     }
+    var receiveVolume: Double {
+        didSet {
+            defaults.set(receiveVolume, forKey: Self.receiveVolumeKey)
+            audio.receiveVolume = receiveVolume
+        }
+    }
+    var themeID: String {
+        didSet { defaults.set(themeID, forKey: Self.themeKey) }
+    }
+    var theme: Theme { Theme.named(themeID) }
     var transmitGainDB: Double {
         didSet {
             let clamped = min(max(transmitGainDB, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -182,6 +194,9 @@ final class RadioAppModel {
     private(set) var logExportText: String = ""
     private(set) var activeErrorBanner: String?
     private(set) var pendingFrequencyHz: UInt64?
+    /// Shown by the mode and filter pickers until the radio confirms or refuses the change.
+    private(set) var pendingMode: RadioMode?
+    private(set) var pendingFilter: Int?
 
     /// The attempt in progress while reconnecting after a dropped link, else nil.
     private(set) var reconnectAttempt: Int?
@@ -208,6 +223,9 @@ final class RadioAppModel {
     var isArmed: Bool { state.isPTTArmed }
     var isReceiveMuted: Bool { audio.isReceiveMuted }
     var displayedFrequencyHz: UInt64 { pendingFrequencyHz ?? state.frequencyHz }
+    /// nil when the radio is in a mode the app can't select.
+    var displayedMode: RadioMode? { pendingMode ?? (state.unsupportedModeCode == nil ? state.mode : nil) }
+    var displayedFilter: Int { pendingFilter ?? state.filter }
 
     var radioProfile: RadioProfile {
         isSessionActive ? (sessionProfile ?? savedConnection.profile) : savedConnection.profile
@@ -220,8 +238,26 @@ final class RadioAppModel {
         return "Reconnecting (attempt \(reconnectAttempt))…"
     }
 
+    /// Short status for the header; error details go in the banner.
+    var headerStatusText: String {
+        switch state.phase {
+        case .ready, .transmitting, .tuning:
+            let label = switch state.phase {
+            case .transmitting: "Transmitting"
+            case .tuning: "Tuning"
+            default: state.statusMessage.hasPrefix("Connected") ? "Connected" : state.statusMessage
+            }
+            return "\(label) · \(state.rttMilliseconds) ms"
+        case .failed where reconnectAttempt == nil:
+            return "Not connected"
+        default:
+            return statusText
+        }
+    }
+
     var canArmVoice: Bool {
         state.phase.hasOpenSession
+            && !audio.isPlayingRecording
             && sceneActive
             && (!audio.isRunning || audio.microphoneAvailable)
             && !audio.isAirPlayOutput
@@ -233,6 +269,7 @@ final class RadioAppModel {
 
     var pttAvailabilityHint: String? {
         if !state.phase.hasOpenSession { return "Connect to a radio to transmit." }
+        if audio.isPlayingRecording { return "Stop the recording to transmit." }
         if !sceneActive { return "Return app to foreground to transmit." }
         if audio.isAirPlayOutput { return "AirPlay output is receive-only. Switch route to transmit." }
         if audio.isRunning && !audio.microphoneAvailable { return "Microphone unavailable on current audio route." }
@@ -286,6 +323,11 @@ final class RadioAppModel {
         let receiveBuffer = ReceiveBufferSize(rawValue: defaults.integer(forKey: Self.receiveBufferKey)) ?? .normal
         self.receiveBuffer = receiveBuffer
         self.audio.receiveBufferMilliseconds = receiveBuffer.rawValue
+
+        let receiveVolume = min(max(defaults.object(forKey: Self.receiveVolumeKey) as? Double ?? 1, 0), 1)
+        self.receiveVolume = receiveVolume
+        self.audio.receiveVolume = receiveVolume
+        self.themeID = defaults.string(forKey: Self.themeKey) ?? Theme.system.id
 
         let storedGain = defaults.object(forKey: Self.txGainKey) as? Double ?? 0.0
         let clampedGain = min(max(storedGain, TransmitAudioGain.minDecibels), TransmitAudioGain.maxDecibels)
@@ -374,6 +416,10 @@ final class RadioAppModel {
         self.activeProfileID = shack7300.id
         self.savedConnection = shack7300.connection
         self.quickSets = QuickSet.defaults
+        let arguments = ProcessInfo.processInfo.arguments
+        if let index = arguments.firstIndex(of: "-screenshotTheme"), index + 1 < arguments.count {
+            self.themeID = arguments[index + 1]
+        }
 
         var demo = RadioState()
         demo.phase = .ready
@@ -382,6 +428,7 @@ final class RadioAppModel {
         demo.mode = .usb
         demo.dataMode = true
         demo.filter = 1
+        demo.filterWidthIndex = 34
         demo.preamp = .preamp1
         demo.noiseBlankerEnabled = true
         demo.noiseBlankerLevelPercent = 40
@@ -405,10 +452,18 @@ final class RadioAppModel {
         demo.managesVoiceMod = true
         demo.rttMilliseconds = 4
         demo.statusMessage = "Connected · 192.168.1.50"
+        if arguments.contains("-screenshot705") {
+            self.activeProfileID = portable705.id
+            self.savedConnection = portable705.connection
+            demo.connectedRadioName = "IC-705"
+            demo.frequencyHz = 145_500_000
+            demo.mode = .fm
+            demo.dataMode = false
+        }
         self.state = demo
         self.logEntries = [
             RadioLogEntry(timestamp: Date().addingTimeInterval(-90), isError: false, message: "Connected to IC-7300MK2 (4 ms RTT)"),
-            RadioLogEntry(timestamp: Date().addingTimeInterval(-45), isError: false, message: "Quick Tune: 20m FT8 (14,074.000 kHz USB-D)")
+            RadioLogEntry(timestamp: Date().addingTimeInterval(-45), isError: false, message: "Quick Tune: 20m FT8 (14,074.00 kHz USB-D)")
         ]
     }
     #endif
@@ -753,8 +808,22 @@ final class RadioAppModel {
     }
 
     func setOperatingMode(_ mode: RadioMode, dataMode: Bool, filter: Int) async {
-        do { try await client.setOperatingMode(mode, dataMode: dataMode, filter: filter) }
-        catch { reportActionError(error) }
+        pendingMode = mode
+        pendingFilter = filter
+        do {
+            try await client.setOperatingMode(mode, dataMode: dataMode, filter: filter)
+            // The confirming state event may still be queued; don't flash the old mode meanwhile.
+            state.mode = mode
+            state.unsupportedModeCode = nil
+            state.filter = filter
+        } catch {
+            reportActionError(error)
+        }
+        // A newer tap owns the pickers now.
+        if pendingMode == mode, pendingFilter == filter {
+            pendingMode = nil
+            pendingFilter = nil
+        }
     }
 
     // MARK: - Front End, DSP, RF Gain & Compressor
@@ -976,7 +1045,25 @@ final class RadioAppModel {
         } else if state.phase.hasOpenSession {
             await recording.start(frequencyHz: state.frequencyHz, mode: state.operatingModeDisplay)
         }
+        if let error = recording.recordingError {
+            appendLog("Recording: \(error)", isError: true)
+            showErrorBanner("Recording: \(error)")
+        }
         syncLiveActivity()
+    }
+
+    /// Unkeys and disarms, then silences the radio so a saved recording can be heard.
+    func beginRecordingPlayback() async {
+        audio.isPlayingRecording = true
+        await disarmAndStopTx(reason: "Playing a recording")
+        await audio.activateForRecordingPlayback()
+    }
+
+    func endRecordingPlayback() async {
+        guard audio.isPlayingRecording else { return }
+        audio.isPlayingRecording = false
+        // Gives audio back to other apps when no radio session needs it.
+        if !isSessionActive && !audio.isRunning { await audio.stop() }
     }
 
     func setRecordingFromIntent(_ shouldRecord: Bool, sessionID: UUID?) async {
