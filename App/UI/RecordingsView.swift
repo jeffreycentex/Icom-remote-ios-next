@@ -2,6 +2,7 @@
 import AVFAudio
 import Observation
 import SwiftUI
+import UIKit
 
 /// The recordings in Documents/Recordings, newest first, with the export folder below.
 /// Tap to play or pause, swipe to delete. The radio is muted and PTT locked during playback.
@@ -68,7 +69,7 @@ struct RecordingsView: View {
                 } header: {
                     Text("Export Folder")
                 } footer: {
-                    Text("Recordings are kept in the app, and in Files under On My iPhone. New ones are also copied to the folder you choose.")
+                    Text("Recordings are kept in the app, and in Files under On My \(UIDevice.current.model). New ones are also copied to the folder you choose.")
                 }
             }
             .navigationTitle("Recordings")
@@ -163,6 +164,7 @@ private struct RecordingRow: View {
                             .truncationMode(.middle)
                         Text(detail)
                             .font(.caption.monospacedDigit())
+                            .multilineTextAlignment(.leading)
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
